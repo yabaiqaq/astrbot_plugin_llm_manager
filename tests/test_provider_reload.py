@@ -66,7 +66,7 @@ class ProviderReloadTest(unittest.TestCase):
                 warning=lambda *a, **k: None,
             ),
             "PROVIDER_TYPE_NAME": "llm_manager",
-            "PROVIDER_IMPL_VERSION": 3,
+            "PROVIDER_IMPL_VERSION": 4,
             "_manager_provider": self.current_module,
         }
         load_methods(self.namespace)
@@ -93,7 +93,7 @@ class ProviderReloadTest(unittest.TestCase):
 
     def test_current_instance_is_kept(self):
         manager = FakeManager([
-            FakeProvider({"type": "llm_manager", "id": "llm"}, self.current_module, 3)
+            FakeProvider({"type": "llm_manager", "id": "llm"}, self.current_module, 4)
         ])
         self.run_rebuild(self.make_plugin(manager))
         self.assertEqual(manager.reloaded, [])

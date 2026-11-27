@@ -53,9 +53,10 @@ from .store import DEFAULT_MODALITIES, Store
 
 # Pillow 仅影响卡片图片，不应阻断插件加载；缺失时回退纯文本。
 try:
-    from .renderer import render_catalog_image
+    from .renderer import render_catalog_image, render_notice_image
 except Exception as e:  # noqa: BLE001
     render_catalog_image = None
+    render_notice_image = None
     logger.warning("Pillow/renderer 不可用，卡片图片将回退纯文本：%s", e)
 
 PLUGIN_NAME = "astrbot_plugin_llm_manager"
@@ -558,7 +559,7 @@ def _resolve_and_apply(
     return f"已全局切换到 [{item['num']}] {item['model']}（{item['instance_id']}）。"
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.2")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.3")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -644,15 +645,52 @@ class LLMManagerPlugin(Star):
             provider_id,
         )
 
-    async def _send_fallback_notice(self, session: str, text: str) -> None:
-        """把故障转移回执作为独立消息发到会话，早于 LLM 回复。
+    async def _send_fallback_notice(self, session: str, notice) -> None:
+        """把故障转移回执作为独立消息发到会话。
 
-        走 context.send_message 而不是追加到回复正文：下游渲染插件（如
-        传话筒）只处理 LLM 响应，独立消息不会被画进图片或写入对话历史。
+        优先渲染成图片卡片（只含模型名与失败类别，不含密钥）；Pillow 或
+        中文字体不可用时回退纯文本。走 context.send_message 而不是追加到
+        回复正文：下游渲染插件只处理 LLM 响应，独立消息不会被画进它的图片。
         """
         from astrbot.core.message.message_event_result import MessageChain
 
-        await self.context.send_message(session, MessageChain().message(text))
+        if isinstance(notice, dict):
+            payload = notice
+            text = str(notice.get("text") or "").strip()
+            rows = notice.get("rows") or []
+        else:  # 兼容旧版 Provider 传入纯文本
+            payload = {}
+            text = str(notice or "").strip()
+            rows = []
+
+        img_path = None
+        if render_notice_image is not None and rows:
+            try:
+                img_path = render_notice_image(payload)
+            except Exception as e:  # noqa: BLE001
+                logger.info(
+                    "[LLM Manager] 回执图片渲染失败，回退纯文本：%s",
+                    type(e).__name__,
+                )
+        if img_path:
+            try:
+                chain = MessageChain().file_image(img_path)
+            except Exception:  # noqa: BLE001
+                chain = MessageChain().message(text) if text else None
+        elif text:
+            chain = MessageChain().message(text)
+        else:
+            return
+        if chain is None:
+            return
+        try:
+            await self.context.send_message(session, chain)
+        finally:
+            if img_path:
+                try:
+                    os.unlink(img_path)
+                except OSError:
+                    pass
 
     async def terminate(self) -> None:
         set_notice_sender(None)

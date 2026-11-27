@@ -32,7 +32,7 @@ _PLUGIN_NAME = "astrbot_plugin_llm_manager"
 
 #: Provider 实现版本标记。AstrBot 只会重建插件模块、不会重建已缓存的
 #: Provider 实例；插件加载时对比该标记即可识别“还在跑旧代码”的实例。
-PROVIDER_IMPL_VERSION = 3
+PROVIDER_IMPL_VERSION = 4
 
 #: 模块级 Store 单例，由插件 Star 初始化时注入
 _store: Store | None = None
@@ -88,7 +88,10 @@ def set_degrade_notify(enabled: bool) -> None:
 
 
 def set_notice_sender(sender: Any) -> None:
-    """注入回执发送器：async (umo, text) -> None，由插件主类提供。"""
+    """注入回执发送器：async (umo, notice) -> None，由插件主类提供。
+
+    notice 为回执描述 dict（title/rows/text 等），发送端可据此渲染图片。
+    """
     global _notice_sender, _notice_sender_warned
     _notice_sender = sender
     _notice_sender_warned = False
@@ -99,10 +102,10 @@ def reset_notice_state() -> None:
     _notice_state.clear()
 
 
-async def _emit_notice(umo: str | None, text: str) -> None:
+async def _emit_notice(umo: str | None, notice: dict[str, Any]) -> None:
     """把故障转移回执作为独立消息发出；失败只记异常类型，不影响对话。"""
     global _notice_sender_warned
-    if not text or not umo:
+    if not notice or not umo:
         return
     if _notice_sender is None:
         if not _notice_sender_warned:
@@ -110,7 +113,7 @@ async def _emit_notice(umo: str | None, text: str) -> None:
             logger.info("[LLM Manager] 未注入回执发送器，故障转移回执无法单独发送")
         return
     try:
-        await _notice_sender(umo, text)
+        await _notice_sender(umo, notice)
     except Exception as exc:  # noqa: BLE001
         logger.info("[LLM Manager] 故障转移回执发送失败：%s", type(exc).__name__)
 
@@ -403,8 +406,8 @@ _NOTICE_REASONS = {
 }
 
 
-def _notice_reason(exc: BaseException | None) -> str:
-    """把上次失败归类为一句中文原因；未知时保留分类名。"""
+def _notice_reason_text(exc: BaseException | None) -> str:
+    """把失败归类为一句中文原因，用于回执；未知时保留分类名。"""
     if exc is None:
         return ""
     try:
@@ -412,10 +415,14 @@ def _notice_reason(exc: BaseException | None) -> str:
     except Exception:  # noqa: BLE001
         return ""
     if reason.startswith(("source_", "server_")):
-        label = f"HTTP {reason.split('_', 1)[1]}"
-    else:
-        label = _NOTICE_REASONS.get(reason, reason)
-    return f"（{label}）"
+        return f"HTTP {reason.split('_', 1)[1]}"
+    return _NOTICE_REASONS.get(reason, reason)
+
+
+def _notice_reason(exc: BaseException | None) -> str:
+    """失败原因的括号写法；无原因时返回空串。"""
+    text = _notice_reason_text(exc)
+    return f"（{text}）" if text else ""
 
 
 def _remember_notice(
@@ -919,55 +926,99 @@ class LLMManagerProvider(Provider):
 
         self._record_usage(routed, usage, primary)
 
-    async def _notice_before_attempt(
+    def _notice_degrade_payload(
         self,
-        session_key: str | None,
+        primary: dict[str, Any],
         routed: dict[str, Any],
-        prev_routed: dict[str, Any] | None,
-        exc: BaseException | None,
-    ) -> None:
-        """降级回执：在尝试备选之前单独发出，确保早于 LLM 回复。
-
-        回执不进回复正文，避免被下游渲染插件画进图片或写入对话历史。
-        按会话记住上次已提示的路由，transient 模式每轮重新探测主模型时
-        不会重复刷屏；sticky 模式后续直接走降级目标也不会再提示。
-        """
-        if not _notify_degrade or not session_key:
-            return
-        if exc is None or prev_routed is None:
-            return
-        store = get_store()
-        if not store.fallback_config().get("enabled"):
-            return
-        default = store.resolve(umo=None)
-        if default is None:
-            return
-        default_key = _route_key(default)
-        effective = _route_key(routed)
-        if _notice_state.get(session_key) == (default_key, effective):
-            return
-        if _route_key(prev_routed) == default_key:
+        failures: list[tuple[dict[str, Any], BaseException]],
+    ) -> dict[str, Any]:
+        """降级回执：只强调最终选定的模型，中间跳过的候选收进一行。"""
+        first_exc = failures[0][1] if failures else None
+        default = get_store().resolve(umo=None)
+        default_key = _route_key(default) if default is not None else None
+        primary_is_default = default_key is not None and _route_key(primary) == default_key
+        rows: list[dict[str, Any]] = [
+            {
+                "label": "当前使用",
+                "value": _describe_route(routed),
+                "note": "已自动切换",
+                "tone": "ok",
+            },
+            {
+                "label": "主模型" if primary_is_default else "降级目标",
+                "value": _describe_route(primary),
+                "note": _notice_reason_text(first_exc) or "不可用",
+                "tone": "warn",
+            },
+        ]
+        skipped: list[str] = []
+        for failed, exc in failures[1:]:
+            if _route_key(failed) == _route_key(primary):
+                continue
+            reason = _notice_reason_text(exc) or "不可用"
+            skipped.append(f"{_describe_route(failed)}（{reason}）")
+        if skipped:
+            rows.append(
+                {
+                    "label": "已跳过",
+                    "value": "、".join(skipped),
+                    "note": f"{len(skipped)} 个",
+                    "tone": "muted",
+                }
+            )
+        if primary_is_default:
             text = (
-                f"主模型 {_describe_route(prev_routed)} 请求失败"
-                f"{_notice_reason(exc)}，已自动降级为 {_describe_route(routed)}"
+                f"主模型 {_describe_route(primary)} 请求失败"
+                f"{_notice_reason(first_exc)}，已自动降级为 {_describe_route(routed)}"
             )
         else:
             text = (
-                f"备选 {_describe_route(prev_routed)} 不可用"
-                f"{_notice_reason(exc)}，已自动降级为 {_describe_route(routed)}"
+                f"备选 {_describe_route(primary)} 不可用"
+                f"{_notice_reason(first_exc)}，已自动降级为 {_describe_route(routed)}"
             )
-        await _emit_notice(session_key, text)
+        return {
+            "kind": "degrade",
+            "title": "已自动降级",
+            "subtitle": "主模型不可用，本次请求已由备用模型处理",
+            "accent": "#F08C2E",
+            "accent2": "#F7B267",
+            "rows": rows,
+            "text": text,
+        }
 
-    async def _notice_on_success(
+    def _notice_recover_payload(self, default: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "kind": "recover",
+            "title": "主模型已恢复",
+            "subtitle": "故障转移结束，后续请求回到主模型",
+            "accent": "#2F9E5F",
+            "accent2": "#6FCF97",
+            "rows": [
+                {
+                    "label": "主模型",
+                    "value": _describe_route(default),
+                    "note": "已恢复",
+                    "tone": "ok",
+                }
+            ],
+            "text": (
+                f"主模型 {_describe_route(default)} 已恢复，已自动切回主模型"
+            ),
+        }
+
+    async def _notify_route(
         self,
         session_key: str | None,
+        primary: dict[str, Any],
         routed: dict[str, Any],
+        failures: list[tuple[dict[str, Any], BaseException]],
     ) -> None:
-        """记录本会话路由；只有真正回到主模型时才发恢复回执。
+        """成功选定模型后最多发一条回执。
 
-        恢复必须等请求成功再提示：transient 模式每轮都会先探测主模型，
-        若在请求前就宣布“已恢复”，主模型仍挂着时会每条消息刷一对
-        “已恢复/已降级”。
+        只在“本轮真的发生了切换”时发降级回执，且只提示最终选定的模型：
+        中间候选链不再逐个通知。按会话记住上次已提示的路由，sticky 后续
+        直连降级目标、transient 每轮重探主模型都不会重复刷屏；回到主模型
+        且请求成功时发一条恢复回执。
         """
         if not _notify_degrade or not session_key:
             return
@@ -981,18 +1032,21 @@ class LLMManagerProvider(Provider):
         effective = _route_key(routed)
         previous = _notice_state.get(session_key)
         _remember_notice(session_key, default_key, effective)
-        if previous is None:
+
+        if effective == default_key:
+            if (
+                previous is not None
+                and previous[0] == default_key
+                and previous[1] != default_key
+            ):
+                await _emit_notice(session_key, self._notice_recover_payload(default))
             return
-        prev_default, prev_effective = previous
-        if (
-            effective == default_key
-            and prev_effective != prev_default
-            and prev_default == default_key
-        ):
-            await _emit_notice(
-                session_key,
-                f"主模型 {_describe_route(default)} 已恢复，已自动切回主模型",
-            )
+        # 没有任何失败记录（例如 sticky 下直接使用降级目标）不重复提示
+        if not failures or previous == (default_key, effective):
+            return
+        await _emit_notice(
+            session_key, self._notice_degrade_payload(primary, routed, failures)
+        )
 
     # ---------- 文本对话（非流式）----------
 
@@ -1043,7 +1097,7 @@ class LLMManagerProvider(Provider):
 
         attempted = 0
         last_exc: BaseException | None = None
-        prev_routed: dict[str, Any] | None = None
+        failures: list[tuple[dict[str, Any], BaseException]] = []
 
         for index, routed in enumerate(plan["candidates"]):
             if attempted >= plan["max_attempts"]:
@@ -1069,8 +1123,6 @@ class LLMManagerProvider(Provider):
                 continue
 
             attempted += 1
-            if track_notice:
-                await self._notice_before_attempt(umo, routed, prev_routed, last_exc)
             try:
                 backend = self._backend_for(
                     routed["source"], delegated_timeout, routed["model_name"]
@@ -1097,7 +1149,7 @@ class LLMManagerProvider(Provider):
                 if last_exc is None:
                     self._log_candidate_chain(plan)
                 last_exc = e
-                prev_routed = routed
+                failures.append((routed, e))
                 continue
 
             try:
@@ -1106,7 +1158,7 @@ class LLMManagerProvider(Provider):
                 usage = None
             self._on_success(primary, routed, usage)
             if track_notice:
-                await self._notice_on_success(umo, routed)
+                await self._notify_route(umo, primary, routed, failures)
             return response
 
         if last_exc is not None:
@@ -1157,7 +1209,7 @@ class LLMManagerProvider(Provider):
 
         attempted = 0
         last_exc: BaseException | None = None
-        prev_routed: dict[str, Any] | None = None
+        failures: list[tuple[dict[str, Any], BaseException]] = []
 
         for index, routed in enumerate(plan["candidates"]):
             if attempted >= plan["max_attempts"]:
@@ -1182,11 +1234,9 @@ class LLMManagerProvider(Provider):
                 continue
 
             attempted += 1
-            # 回执必须在首个 chunk 之前发出，才能早于 LLM 回复到达聊天
-            if track_notice:
-                await self._notice_before_attempt(umo, routed, prev_routed, last_exc)
             usage: dict[str, int] | None = None
             visible = False
+            notice_sent = False
             try:
                 backend = self._backend_for(
                     routed["source"], delegated_timeout, routed["model_name"]
@@ -1206,16 +1256,20 @@ class LLMManagerProvider(Provider):
                     if isinstance(chunk, str):
                         if not chunk:
                             continue
-                        visible = True
                     else:
                         # 非字符串 chunk（工具调用/用量）一旦出现就不再切换
-                        visible = True
                         try:
                             candidate = _extract_usage(chunk)
                         except Exception:  # noqa: BLE001
                             candidate = None
                         if candidate:
                             usage = candidate
+                    if not visible:
+                        # 首个可见内容出现即确定最终模型：先发回执，再输出正文
+                        visible = True
+                        if track_notice and not notice_sent:
+                            await self._notify_route(umo, primary, routed, failures)
+                            notice_sent = True
                     yield chunk
             except asyncio.CancelledError:
                 raise
@@ -1229,12 +1283,13 @@ class LLMManagerProvider(Provider):
                 if last_exc is None:
                     self._log_candidate_chain(plan)
                 last_exc = e
-                prev_routed = routed
+                failures.append((routed, e))
                 continue
             else:
                 self._on_success(primary, routed, usage)
-                if track_notice:
-                    await self._notice_on_success(umo, routed)
+                # 空响应也能成功返回：此时首个 chunk 还没到，补发一次回执
+                if track_notice and not notice_sent:
+                    await self._notify_route(umo, primary, routed, failures)
                 return
 
         if last_exc is not None:

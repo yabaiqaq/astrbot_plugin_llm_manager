@@ -54,15 +54,18 @@ SUCCESS = "#52C41A"
 WARNING = "#FAAD14"
 
 # ---------- 字体 ----------
-_FONT_CANDIDATES = [
+_CJK_FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "C:/Windows/Fonts/msyh.ttc",
     "C:/Windows/Fonts/simhei.ttf",
     "C:/Windows/Fonts/simsun.ttc",
+]
+_FONT_CANDIDATES = [
+    *_CJK_FONT_CANDIDATES,
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 ]
 
 _font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
@@ -421,3 +424,210 @@ def _save(img: Image.Image) -> str:
     os.close(fd)
     img.save(path, "PNG", optimize=True)
     return path
+
+
+# ---------- 故障转移回执卡片 ----------
+
+NOTICE_WIDTH = 680
+#: 回执卡片内部按 2 倍尺寸绘制再缩放，边缘更平滑
+_NOTICE_SCALE = 2
+
+_TONE_STYLES = {
+    "warn": ("#FFF4E8", "#D46B08", "#23262B"),
+    "ok": ("#EAF7EE", "#1F7A3D", "#1F7A3D"),
+    "muted": ("#F2F3F5", "#6B7280", "#6B7280"),
+}
+
+
+def notice_font_available() -> bool:
+    """是否有可显示中文的字体；没有时调用方应回退纯文本。"""
+    return any(os.path.exists(path) for path in _CJK_FONT_CANDIDATES)
+
+
+def _hex_to_rgb(value: str | tuple[int, int, int]) -> tuple[int, int, int]:
+    if isinstance(value, tuple):
+        return value
+    value = value.lstrip("#")
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
+    return (int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16))
+
+
+def _mix(
+    a: str | tuple[int, int, int],
+    b: str | tuple[int, int, int],
+    t: float,
+) -> tuple[int, int, int]:
+    ar, ag, ab = _hex_to_rgb(a)
+    br, bg, bb = _hex_to_rgb(b)
+    return (
+        round(ar + (br - ar) * t),
+        round(ag + (bg - ag) * t),
+        round(ab + (bb - ab) * t),
+    )
+
+
+def _gradient(
+    draw: ImageDraw.ImageDraw,
+    width: int,
+    height: int,
+    top: str,
+    bottom: str,
+) -> None:
+    for i in range(height):
+        color = _mix(top, bottom, i / max(1, height - 1))
+        draw.line([(0, i), (width, i)], fill=color)
+
+
+def _wrap_text(
+    draw: ImageDraw.ImageDraw, text: str, font: Any, max_w: int,
+) -> list[str]:
+    """按像素宽度逐字换行（模型名通常没有空格，不能按词切）。"""
+    if not text:
+        return [""]
+    lines: list[str] = []
+    current = ""
+    for ch in text:
+        if ch == "\n":
+            lines.append(current)
+            current = ""
+            continue
+        trial = current + ch
+        if current and _text_width(draw, trial, font) > max_w:
+            lines.append(current)
+            current = ch
+        else:
+            current = trial
+    lines.append(current)
+    return lines
+
+
+def render_notice_image(notice: dict[str, Any]) -> str:
+    """把故障转移回执渲染成卡片图片。
+
+    notice 结构：{title, subtitle, accent, accent2, rows, footer}，其中
+    rows 为 [{label, value, note, tone}]，tone 取 warn/ok/muted。
+    只展示路由与模型名，不包含任何密钥。
+    """
+    if not notice_font_available():
+        raise RuntimeError("未找到可用的中文字体")
+
+    scale = _NOTICE_SCALE
+    width = NOTICE_WIDTH * scale
+    outer = 20 * scale
+    card_pad = 22 * scale
+
+    accent = str(notice.get("accent") or "#5B8FF9")
+    accent2 = str(notice.get("accent2") or "#8FAEFF")
+    title = str(notice.get("title") or "故障转移")
+    subtitle = str(notice.get("subtitle") or "")
+    footer = str(notice.get("footer") or "回执可在插件配置 fallback_notify 中关闭")
+    rows = [row for row in (notice.get("rows") or []) if isinstance(row, dict)]
+
+    f_title = _load_font(27 * scale)
+    f_subtitle = _load_font(13 * scale)
+    f_label = _load_font(12 * scale)
+    f_value = _load_font(17 * scale)
+    f_note = _load_font(11 * scale)
+    f_footer = _load_font(11 * scale)
+
+    measure = ImageDraw.Draw(Image.new("RGB", (8, 8), "#FFFFFF"))
+    inner_w = width - outer * 2 - card_pad * 2
+    line_h = int(17 * scale * 1.5)
+    label_block_h = 24 * scale
+
+    prepared: list[tuple[str, list[str], str, str, int]] = []
+    for row in rows:
+        label = str(row.get("label") or "")
+        value = str(row.get("value") or "")
+        note = str(row.get("note") or "")
+        tone = str(row.get("tone") or "muted")
+        value_lines = _wrap_text(measure, value, f_value, inner_w)
+        row_h = label_block_h + 4 * scale + len(value_lines) * line_h + 16 * scale
+        prepared.append((label, value_lines, note, tone, row_h))
+
+    card_h = card_pad * 2 + sum(item[4] for item in prepared)
+    if prepared:
+        card_h -= 16 * scale  # 去掉最后一行多余的底部间距
+    header_h = 96 * scale
+    card_top = header_h + 14 * scale
+    footer_y = card_top + card_h + 14 * scale
+    total_h = footer_y + 16 * scale + 12 * scale
+
+    img = Image.new("RGB", (width, total_h), "#F7F8FA")
+    draw = ImageDraw.Draw(img)
+    # 浅色底：上半部分带主题色，向下淡出到灰白
+    _gradient(draw, width, total_h, _mix(accent, "#FFFFFF", 0.90), "#F7F8FA")
+    _gradient(draw, width, header_h, accent, accent2)
+
+    # 标题栏装饰圆
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.ellipse(
+        (width - 150 * scale, -55 * scale, width + 15 * scale, 110 * scale),
+        fill=(255, 255, 255, 28),
+    )
+    od.ellipse(
+        (width - 55 * scale, 45 * scale, width + 90 * scale, 190 * scale),
+        fill=(255, 255, 255, 16),
+    )
+    img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+    draw = ImageDraw.Draw(img)
+
+    text_x = outer + 8 * scale
+    draw.text((text_x, 20 * scale), title, font=f_title, fill="#FFFFFF")
+    if subtitle:
+        draw.text((text_x, 62 * scale), subtitle, font=f_subtitle,
+                  fill=_mix(accent, "#FFFFFF", 0.86))
+
+    # 卡片与轻投影
+    _round_rect(
+        draw,
+        (outer + 2 * scale, card_top + 4 * scale,
+         width - outer + 2 * scale, card_top + card_h + 4 * scale),
+        18 * scale,
+        fill="#E7EAF0",
+    )
+    _round_rect(
+        draw,
+        (outer, card_top, width - outer, card_top + card_h),
+        18 * scale,
+        fill="#FFFFFF",
+        outline="#ECEEF2",
+        width=scale,
+    )
+
+    y = card_top + card_pad
+    for label, value_lines, note, tone, row_h in prepared:
+        note_bg, note_fg, value_fg = _TONE_STYLES.get(tone, _TONE_STYLES["muted"])
+        draw.text((outer + card_pad, y + 2 * scale), label, font=f_label,
+                  fill="#8A909C")
+        if note:
+            note_w = _text_width(measure, note, f_note) + 18 * scale
+            note_h = 21 * scale
+            note_x = width - outer - card_pad
+            _round_rect(
+                draw,
+                (note_x - note_w, y - 1 * scale,
+                 note_x, y - 1 * scale + note_h),
+                note_h // 2,
+                fill=note_bg,
+            )
+            draw.text(
+                (note_x - note_w + 9 * scale, y + 3 * scale),
+                note, font=f_note, fill=note_fg,
+            )
+        vy = y + label_block_h
+        for line in value_lines:
+            draw.text((outer + card_pad, vy), line, font=f_value, fill=value_fg)
+            vy += line_h
+        y += row_h
+
+    footer_w = _text_width(measure, footer, f_footer)
+    draw.text(
+        ((width - footer_w) // 2, footer_y),
+        footer, font=f_footer, fill="#A9AFBA",
+    )
+
+    out = img.resize((NOTICE_WIDTH, max(1, round(total_h / scale))), Image.LANCZOS)
+    return _save(out)
