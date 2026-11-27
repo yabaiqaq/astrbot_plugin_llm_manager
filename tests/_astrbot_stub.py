@@ -76,6 +76,17 @@ def _install_stub() -> None:
     register.provider_registry = []
     core_provider.register = register
     core.provider = core_provider
+
+    class _Plain:
+        def __init__(self, text: str = "") -> None:
+            self.text = str(text)
+
+    message = types.ModuleType("astrbot.core.message")
+    components = types.ModuleType("astrbot.core.message.components")
+    components.Plain = _Plain
+    message.components = components
+    core.message = message
+
     astrbot.api = api
     astrbot.core = core
 
@@ -87,6 +98,8 @@ def _install_stub() -> None:
         "astrbot.core": core,
         "astrbot.core.provider": core_provider,
         "astrbot.core.provider.register": register,
+        "astrbot.core.message": message,
+        "astrbot.core.message.components": components,
     }.items():
         sys.modules.setdefault(name, module)
 

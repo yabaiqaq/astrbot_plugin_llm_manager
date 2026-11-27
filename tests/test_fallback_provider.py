@@ -26,6 +26,7 @@ class HTTPError(Exception):
 class FakeBackend:
     text_failures: dict[str, object] = {}
     stream_failures: dict[str, object] = {}
+    text_reply: object | None = None
     calls: list[tuple[str, str, str]] = []
     kwargs_log: list[dict] = []
     instances: list["FakeBackend"] = []
@@ -48,6 +49,8 @@ class FakeBackend:
         failure = FakeBackend.text_failures.get(model)
         if failure is not None:
             raise failure() if callable(failure) else failure
+        if FakeBackend.text_reply is not None:
+            return FakeBackend.text_reply
         return SimpleNamespace(
             usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5)
         )
@@ -90,9 +93,12 @@ class FailoverProviderTest(unittest.TestCase):
         self.addCleanup(manager_provider.set_fallback_timeout, None)
         FakeBackend.text_failures = {}
         FakeBackend.stream_failures = {}
+        FakeBackend.text_reply = None
         FakeBackend.calls = []
         FakeBackend.kwargs_log = []
         FakeBackend.instances = []
+        manager_provider.reset_notice_state()
+        manager_provider.set_degrade_notify(True)
         self.provider = manager_provider.LLMManagerProvider(
             {"model": "main", "type": "llm_manager"}, {}
         )
@@ -195,12 +201,14 @@ class FailoverProviderTest(unittest.TestCase):
         FakeBackend.stream_failures["m1"] = "before"
 
         async def collect():
-            return [chunk async for chunk in self.provider.text_chat_stream(prompt="hi")]
+            return [chunk async for chunk in self.provider.text_chat_stream(
+                prompt="hi", session_id="s1"
+            )]
 
         chunks = asyncio.run(collect())
-        self.assertEqual(
-            [c for c in chunks if isinstance(c, str)], ["ok"]
-        )
+        strings = [c for c in chunks if isinstance(c, str)]
+        self.assertEqual(strings[0], "ok")
+        self.assertIn("本条由 A_通用/m2 回答", strings[-1])
         self.assertEqual(
             [call[2] for call in FakeBackend.calls], ["m1", "m2"]
         )
@@ -305,6 +313,129 @@ class FailoverProviderTest(unittest.TestCase):
 
         self.assertEqual([call[2] for call in FakeBackend.calls], ["m1"])
         self.assertIsNone(self.store.degraded_model())
+
+    def test_degrade_notice_on_fallback_and_no_repeat(self):
+        self.enable_pool(mode="sticky")
+        FakeBackend.text_reply = "answer"
+        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+
+        reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+        self.assertTrue(reply.startswith("answer"))
+        self.assertIn("—— 主模型 A_通用/m1 请求失败（HTTP 503）", reply)
+        self.assertIn("本条由 A_通用/m2 回答", reply)
+
+        # 后续消息直接走降级目标，不再重复提示
+        FakeBackend.calls = []
+        reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+        self.assertEqual(reply, "answer")
+
+    def test_degrade_notice_on_pool_cascade(self):
+        self.enable_pool(mode="sticky")
+        FakeBackend.text_reply = "answer"
+        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+        asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+
+        FakeBackend.text_failures["m2"] = lambda: HTTPError(503)
+        reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+
+        self.assertIn("备选 A_通用/m2 不可用（HTTP 503）", reply)
+        self.assertIn("本条由 B_通用/n1 回答", reply)
+
+    def test_degrade_notice_on_recovery(self):
+        self.enable_pool(mode="sticky")
+        FakeBackend.text_reply = "answer"
+        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+        asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+
+        self.store.reset_cooldowns()
+        FakeBackend.text_failures = {}
+        reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+
+        self.assertIn("主模型 A_通用/m1 已恢复", reply)
+
+    def test_degrade_notice_can_be_disabled(self):
+        self.enable_pool(mode="sticky")
+        FakeBackend.text_reply = "answer"
+        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+        manager_provider.set_degrade_notify(False)
+
+        reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+
+        self.assertEqual(reply, "answer")
+        self.assertEqual(
+            self.store.degraded_model(),
+            {"instance_id": "A_通用", "model": "m2"},
+        )
+
+    def test_degrade_notice_works_in_transient_without_spam(self):
+        self.enable_pool(mode="transient")
+        FakeBackend.text_reply = "answer"
+        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+
+        first = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+        self.assertIn("本条由 A_通用/m2 回答", first)
+
+        # 主模型仍不可用：每轮都降级到同一个备选，不重复提示
+        second = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+        self.assertEqual(second, "answer")
+
+        # 主模型恢复后提示一次
+        FakeBackend.text_failures = {}
+        third = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+        self.assertIn("已恢复", third)
+
+    def test_degrade_notice_skips_manual_session(self):
+        self.enable_pool(mode="sticky")
+        FakeBackend.text_reply = "answer"
+        self.store.set_conversation_override("s1", "B_通用/n1")
+
+        reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+
+        self.assertEqual(reply, "answer")
+
+    def test_stream_appends_degrade_notice(self):
+        self.enable_pool(mode="sticky")
+        FakeBackend.stream_failures["m1"] = "before"
+
+        async def collect():
+            return [chunk async for chunk in self.provider.text_chat_stream(
+                prompt="hi", session_id="s1"
+            )]
+
+        text = "".join(c for c in asyncio.run(collect()) if isinstance(c, str))
+
+        self.assertTrue(text.startswith("ok"))
+        self.assertIn("—— 主模型 A_通用/m1 请求失败（HTTP 503）", text)
+        self.assertIn("本条由 A_通用/m2 回答", text)
+
+    def test_degrade_notice_appends_to_llm_response_chain(self):
+        """AstrBot 4.x 的 text_chat 返回 LLMResponse，提示要进入 result_chain。"""
+        self.enable_pool(mode="sticky")
+        response = SimpleNamespace(
+            result_chain=SimpleNamespace(chain=[]),
+            _completion_text="answer",
+        )
+        FakeBackend.text_reply = response
+        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+
+        result = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+
+        self.assertIs(result, response)
+        self.assertEqual(len(response.result_chain.chain), 1)
+        self.assertIn(
+            "主模型 A_通用/m1 请求失败（HTTP 503）",
+            response.result_chain.chain[-1].text,
+        )
+
+    def test_degrade_notice_skipped_without_session(self):
+        """标题生成/图片描述等没有 umo 的调用不应被追加提示。"""
+        self.enable_pool(mode="sticky")
+        FakeBackend.text_reply = "answer"
+        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+
+        reply = asyncio.run(self.provider.text_chat(prompt="hi"))
+
+        self.assertEqual(reply, "answer")
 
     def test_move_pool_clears_degraded_and_applies_new_order(self):
         self.enable_pool(mode="sticky")

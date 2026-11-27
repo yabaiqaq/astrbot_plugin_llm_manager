@@ -38,6 +38,12 @@ _verbose_routing_log = True
 #: 有备选可切时委派后端的单次请求超时（秒）；None 表示沿用源配置
 _fallback_timeout: int | None = None
 
+#: 是否在回复末尾提示故障转移（降级/恢复）；由插件配置注入
+_notify_degrade = True
+
+#: 每个会话上次成功回答使用的模型：umo -> (当时的主模型, 实际模型, 是否降级)
+_notice_state: dict[str, tuple[tuple[str, str], tuple[str, str], bool]] = {}
+
 
 def set_store(store: Store) -> None:
     """由插件主类在 __init__ 时注入共享 Store。"""
@@ -64,6 +70,17 @@ def set_fallback_timeout(seconds: int | None) -> None:
     except (TypeError, ValueError):
         value = 0
     _fallback_timeout = value if value > 0 else None
+
+
+def set_degrade_notify(enabled: bool) -> None:
+    """由插件主类按 WebUI 配置开关“故障转移回复提示”。"""
+    global _notify_degrade
+    _notify_degrade = bool(enabled)
+
+
+def reset_notice_state() -> None:
+    """清空会话提示状态（测试与热重载时调用）。"""
+    _notice_state.clear()
 
 
 def get_store() -> Store:
@@ -337,6 +354,96 @@ def _route_key(routed: dict[str, Any]) -> tuple[str, str]:
 
 def _describe_route(routed: dict[str, Any]) -> str:
     return f"{routed['instance']['id']}/{routed['model_name']}"
+
+
+#: 回复提示里展示的失败原因（只含类别，不含密钥与请求内容）
+_NOTICE_REASONS = {
+    "timeout_or_connection": "超时或网络异常",
+    "rate_limit": "触发限流",
+    "auth_or_quota": "鉴权或额度异常",
+    "auth": "鉴权失败",
+    "model_not_found": "模型不可用",
+    "server_error": "服务端错误",
+    "context_length": "上下文超长",
+    "content_policy": "内容被拒绝",
+    "bad_request": "请求不合法",
+    "cancelled": "请求已取消",
+}
+
+
+def _notice_reason(exc: BaseException | None) -> str:
+    """把上次失败归类为一句中文原因；未知时保留分类名。"""
+    if exc is None:
+        return ""
+    try:
+        _, _, reason = _classify_error(exc)
+    except Exception:  # noqa: BLE001
+        return ""
+    if reason.startswith(("source_", "server_")):
+        label = f"HTTP {reason.split('_', 1)[1]}"
+    else:
+        label = _NOTICE_REASONS.get(reason, reason)
+    return f"（{label}）"
+
+
+def _remember_notice(
+    key: str,
+    default_key: tuple[str, str],
+    effective_key: tuple[str, str],
+) -> None:
+    """记录某会话上次实际使用的模型；最多保留 200 个会话。"""
+    _notice_state.pop(key, None)
+    _notice_state[key] = (default_key, effective_key, effective_key != default_key)
+    while len(_notice_state) > 200:
+        _notice_state.pop(next(iter(_notice_state)), None)
+
+
+def _plain_component(text: str) -> Any:
+    """构造 AstrBot 的 Plain 组件；不同版本导入路径不同。"""
+    try:
+        from astrbot.core.message.components import Plain
+    except ImportError:
+        from astrbot.api.message_components import Plain
+    return Plain(text)
+
+
+def _attach_notice(text: Any, notice: str) -> Any:
+    """把提示追加到回复末尾。
+
+    AstrBot 4.x 的 text_chat 返回 LLMResponse（结果在 result_chain 中），
+    旧版本直接返回字符串，两种都要支持；回复结构无法识别时保持原样。
+    """
+    if not notice:
+        return text
+    suffix = f"—— {notice}"
+    if isinstance(text, str):
+        body = text.rstrip()
+        return f"{body}\n\n{suffix}" if body else suffix
+
+    chain = getattr(text, "result_chain", None)
+    components = getattr(chain, "chain", None)
+    if isinstance(components, list):
+        try:
+            components.append(_plain_component(f"\n\n{suffix}"))
+            return text
+        except Exception as exc:  # noqa: BLE001
+            logger.info(
+                "[LLM Manager] 无法追加故障转移提示到 result_chain：%s", exc
+            )
+
+    # 仅在没有 result_chain 时才写 _completion_text；直接给 completion_text
+    # 赋值会清空 result_chain 里的 Plain 组件，把整段回复吃掉。
+    current = getattr(text, "_completion_text", None)
+    if chain is None and isinstance(current, str):
+        body = current.rstrip()
+        text._completion_text = f"{body}\n\n{suffix}" if body else suffix
+        return text
+
+    logger.info(
+        "[LLM Manager] 回复结构不支持追加故障转移提示，已跳过：%s",
+        type(text).__name__,
+    )
+    return text
 
 
 def _is_route_cooling(store: Any, routed: dict[str, Any]) -> bool:
@@ -824,6 +931,61 @@ class LLMManagerProvider(Provider):
 
         self._record_usage(routed, usage, primary)
 
+    def _success_notice(
+        self,
+        session_key: str,
+        routed: dict[str, Any],
+        exc: BaseException | None,
+    ) -> str:
+        """生成回复末尾的故障转移提示；模型未发生切换时返回空串。
+
+        按会话记住上次实际回答的模型，因此 sticky 模式下后续直接走备选
+        的消息不会重复提示，transient 模式每轮重新探测主模型也不会刷屏；
+        只在“换了模型”或“回到主模型”时提示一次。
+        """
+        if not _notify_degrade:
+            return ""
+        store = get_store()
+        if not store.fallback_config().get("enabled"):
+            return ""
+        default = store.resolve(umo=None)
+        if default is None:
+            return ""
+        default_key = _route_key(default)
+        effective = _route_key(routed)
+        previous = _notice_state.get(session_key)
+
+        if previous is None:
+            _remember_notice(session_key, default_key, effective)
+            if effective == default_key:
+                return ""
+            verb = "请求失败" if exc is not None else "暂不可用"
+            return (
+                f"主模型 {_describe_route(default)} {verb}{_notice_reason(exc)}，"
+                f"本条由 {_describe_route(routed)} 回答"
+            )
+
+        prev_default, prev_effective, was_degraded = previous
+        if effective != default_key:
+            if was_degraded and prev_effective == effective:
+                return ""
+            _remember_notice(session_key, default_key, effective)
+            if was_degraded:
+                source = f"{prev_effective[0]}/{prev_effective[1]}"
+                return (
+                    f"备选 {source} 不可用{_notice_reason(exc)}，"
+                    f"本条由 {_describe_route(routed)} 回答"
+                )
+            return (
+                f"主模型 {_describe_route(default)} 请求失败{_notice_reason(exc)}，"
+                f"本条由 {_describe_route(routed)} 回答"
+            )
+
+        _remember_notice(session_key, default_key, effective)
+        if was_degraded and prev_default == default_key:
+            return f"主模型 {_describe_route(default)} 已恢复，后续请求回到主模型"
+        return ""
+
     # ---------- 文本对话（非流式）----------
 
     async def text_chat(
@@ -843,8 +1005,15 @@ class LLMManagerProvider(Provider):
         **kwargs: Any,
     ) -> str:
         required = _required_modalities(image_urls, audio_urls, func_tool)
-        primary = self._route(model, session_id, kwargs, required)
         store = get_store()
+        umo = _conversation_key(session_id, kwargs)
+        configured_model = str(self.provider_config.get("model") or "")
+        explicit_model = bool(model) and model != configured_model
+        override = store.get_conversation_override(umo) if umo else None
+        # 手动会话切换与显式模型请求不参与“全局降级”提示；
+        # 没有会话来源的调用（标题生成、图片描述等）也不提示，避免污染其输出。
+        track_notice = bool(umo) and not explicit_model and override is None
+        primary = self._route(model, session_id, kwargs, required)
         plan = self._prepare_plan(primary, image_urls, audio_urls, func_tool)
         # 有备选可切时，不让 AstrBot 核心的多次重试拖住降级：
         # 单次尝试失败即交给本插件的故障转移，超时也可由插件配置指定。
@@ -924,6 +1093,11 @@ class LLMManagerProvider(Provider):
             except Exception:  # noqa: BLE001
                 usage = None
             self._on_success(primary, routed, usage)
+            if track_notice:
+                response = _attach_notice(
+                    response,
+                    self._success_notice(umo, routed, last_exc),
+                )
             return response
 
         if last_exc is not None:
@@ -948,8 +1122,13 @@ class LLMManagerProvider(Provider):
         **kwargs: Any,
     ) -> AsyncGenerator[str, None]:
         required = _required_modalities(image_urls, audio_urls, func_tool)
-        primary = self._route(model, session_id, kwargs, required)
         store = get_store()
+        umo = _conversation_key(session_id, kwargs)
+        configured_model = str(self.provider_config.get("model") or "")
+        explicit_model = bool(model) and model != configured_model
+        override = store.get_conversation_override(umo) if umo else None
+        track_notice = bool(umo) and not explicit_model and override is None
+        primary = self._route(model, session_id, kwargs, required)
         plan = self._prepare_plan(primary, image_urls, audio_urls, func_tool)
         # 与 text_chat 一致：有备选时单次尝试即降级，超时按插件配置
         fast_switch = len(plan["candidates"]) > 1
@@ -1040,6 +1219,11 @@ class LLMManagerProvider(Provider):
                 continue
             else:
                 self._on_success(primary, routed, usage)
+                if track_notice:
+                    notice = self._success_notice(umo, routed, last_exc)
+                    if notice:
+                        prefix = "\n\n" if visible else ""
+                        yield prefix + "—— " + notice
                 return
 
         if last_exc is not None:
