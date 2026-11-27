@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sys
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -29,6 +30,10 @@ from .store import DEFAULT_MODALITIES, Store
 PROVIDER_TYPE_NAME = "llm_manager"
 _PLUGIN_NAME = "astrbot_plugin_llm_manager"
 
+#: Provider 实现版本标记。AstrBot 只会重建插件模块、不会重建已缓存的
+#: Provider 实例；插件加载时对比该标记即可识别“还在跑旧代码”的实例。
+PROVIDER_IMPL_VERSION = 3
+
 #: 模块级 Store 单例，由插件 Star 初始化时注入
 _store: Store | None = None
 
@@ -38,11 +43,15 @@ _verbose_routing_log = True
 #: 有备选可切时委派后端的单次请求超时（秒）；None 表示沿用源配置
 _fallback_timeout: int | None = None
 
-#: 是否在回复末尾提示故障转移（降级/恢复）；由插件配置注入
+#: 是否单独发送故障转移回执（降级/恢复）；由插件配置注入
 _notify_degrade = True
 
-#: 每个会话上次成功回答使用的模型：umo -> (当时的主模型, 实际模型, 是否降级)
-_notice_state: dict[str, tuple[tuple[str, str], tuple[str, str], bool]] = {}
+#: 每个会话上次已提示的路由：umo -> (当时的主模型, 实际模型)
+_notice_state: dict[str, tuple[tuple[str, str], tuple[str, str]]] = {}
+
+#: 回执发送器，由插件主类注入（内部走 context.send_message）
+_notice_sender: Any = None
+_notice_sender_warned = False
 
 
 def set_store(store: Store) -> None:
@@ -73,14 +82,37 @@ def set_fallback_timeout(seconds: int | None) -> None:
 
 
 def set_degrade_notify(enabled: bool) -> None:
-    """由插件主类按 WebUI 配置开关“故障转移回复提示”。"""
+    """由插件主类按 WebUI 配置开关“故障转移回执”。"""
     global _notify_degrade
     _notify_degrade = bool(enabled)
+
+
+def set_notice_sender(sender: Any) -> None:
+    """注入回执发送器：async (umo, text) -> None，由插件主类提供。"""
+    global _notice_sender, _notice_sender_warned
+    _notice_sender = sender
+    _notice_sender_warned = False
 
 
 def reset_notice_state() -> None:
     """清空会话提示状态（测试与热重载时调用）。"""
     _notice_state.clear()
+
+
+async def _emit_notice(umo: str | None, text: str) -> None:
+    """把故障转移回执作为独立消息发出；失败只记异常类型，不影响对话。"""
+    global _notice_sender_warned
+    if not text or not umo:
+        return
+    if _notice_sender is None:
+        if not _notice_sender_warned:
+            _notice_sender_warned = True
+            logger.info("[LLM Manager] 未注入回执发送器，故障转移回执无法单独发送")
+        return
+    try:
+        await _notice_sender(umo, text)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("[LLM Manager] 故障转移回执发送失败：%s", type(exc).__name__)
 
 
 def get_store() -> Store:
@@ -391,59 +423,11 @@ def _remember_notice(
     default_key: tuple[str, str],
     effective_key: tuple[str, str],
 ) -> None:
-    """记录某会话上次实际使用的模型；最多保留 200 个会话。"""
+    """记录某会话上次已提示的路由；最多保留 200 个会话。"""
     _notice_state.pop(key, None)
-    _notice_state[key] = (default_key, effective_key, effective_key != default_key)
+    _notice_state[key] = (default_key, effective_key)
     while len(_notice_state) > 200:
         _notice_state.pop(next(iter(_notice_state)), None)
-
-
-def _plain_component(text: str) -> Any:
-    """构造 AstrBot 的 Plain 组件；不同版本导入路径不同。"""
-    try:
-        from astrbot.core.message.components import Plain
-    except ImportError:
-        from astrbot.api.message_components import Plain
-    return Plain(text)
-
-
-def _attach_notice(text: Any, notice: str) -> Any:
-    """把提示追加到回复末尾。
-
-    AstrBot 4.x 的 text_chat 返回 LLMResponse（结果在 result_chain 中），
-    旧版本直接返回字符串，两种都要支持；回复结构无法识别时保持原样。
-    """
-    if not notice:
-        return text
-    suffix = f"—— {notice}"
-    if isinstance(text, str):
-        body = text.rstrip()
-        return f"{body}\n\n{suffix}" if body else suffix
-
-    chain = getattr(text, "result_chain", None)
-    components = getattr(chain, "chain", None)
-    if isinstance(components, list):
-        try:
-            components.append(_plain_component(f"\n\n{suffix}"))
-            return text
-        except Exception as exc:  # noqa: BLE001
-            logger.info(
-                "[LLM Manager] 无法追加故障转移提示到 result_chain：%s", exc
-            )
-
-    # 仅在没有 result_chain 时才写 _completion_text；直接给 completion_text
-    # 赋值会清空 result_chain 里的 Plain 组件，把整段回复吃掉。
-    current = getattr(text, "_completion_text", None)
-    if chain is None and isinstance(current, str):
-        body = current.rstrip()
-        text._completion_text = f"{body}\n\n{suffix}" if body else suffix
-        return text
-
-    logger.info(
-        "[LLM Manager] 回复结构不支持追加故障转移提示，已跳过：%s",
-        type(text).__name__,
-    )
-    return text
 
 
 def _is_route_cooling(store: Any, routed: dict[str, Any]) -> bool:
@@ -476,6 +460,10 @@ class LLMManagerProvider(Provider):
     def __init__(self, provider_config: dict[str, Any], provider_settings: Any) -> None:
         Provider.__init__(self, provider_config, provider_settings)
         self._backend_cache: dict[tuple[str, str], Any] = {}
+        # 记录创建时的实现版本与模块对象：插件热重载后，这两者都会与
+        # 当前模块不一致，插件据此主动重建 Provider，免去完整重启。
+        self._impl_version = PROVIDER_IMPL_VERSION
+        self._impl_module = sys.modules.get(__name__)
         # model 字段是占位符（用户在 WebUI 填什么都行，实际模型由 Store 路由决定）
         self.set_model(str(provider_config.get("model") or PROVIDER_TYPE_NAME))
 
@@ -931,60 +919,80 @@ class LLMManagerProvider(Provider):
 
         self._record_usage(routed, usage, primary)
 
-    def _success_notice(
+    async def _notice_before_attempt(
         self,
-        session_key: str,
+        session_key: str | None,
         routed: dict[str, Any],
+        prev_routed: dict[str, Any] | None,
         exc: BaseException | None,
-    ) -> str:
-        """生成回复末尾的故障转移提示；模型未发生切换时返回空串。
+    ) -> None:
+        """降级回执：在尝试备选之前单独发出，确保早于 LLM 回复。
 
-        按会话记住上次实际回答的模型，因此 sticky 模式下后续直接走备选
-        的消息不会重复提示，transient 模式每轮重新探测主模型也不会刷屏；
-        只在“换了模型”或“回到主模型”时提示一次。
+        回执不进回复正文，避免被下游渲染插件画进图片或写入对话历史。
+        按会话记住上次已提示的路由，transient 模式每轮重新探测主模型时
+        不会重复刷屏；sticky 模式后续直接走降级目标也不会再提示。
         """
-        if not _notify_degrade:
-            return ""
+        if not _notify_degrade or not session_key:
+            return
+        if exc is None or prev_routed is None:
+            return
         store = get_store()
         if not store.fallback_config().get("enabled"):
-            return ""
+            return
         default = store.resolve(umo=None)
         if default is None:
-            return ""
+            return
+        default_key = _route_key(default)
+        effective = _route_key(routed)
+        if _notice_state.get(session_key) == (default_key, effective):
+            return
+        if _route_key(prev_routed) == default_key:
+            text = (
+                f"主模型 {_describe_route(prev_routed)} 请求失败"
+                f"{_notice_reason(exc)}，已自动降级为 {_describe_route(routed)}"
+            )
+        else:
+            text = (
+                f"备选 {_describe_route(prev_routed)} 不可用"
+                f"{_notice_reason(exc)}，已自动降级为 {_describe_route(routed)}"
+            )
+        await _emit_notice(session_key, text)
+
+    async def _notice_on_success(
+        self,
+        session_key: str | None,
+        routed: dict[str, Any],
+    ) -> None:
+        """记录本会话路由；只有真正回到主模型时才发恢复回执。
+
+        恢复必须等请求成功再提示：transient 模式每轮都会先探测主模型，
+        若在请求前就宣布“已恢复”，主模型仍挂着时会每条消息刷一对
+        “已恢复/已降级”。
+        """
+        if not _notify_degrade or not session_key:
+            return
+        store = get_store()
+        if not store.fallback_config().get("enabled"):
+            return
+        default = store.resolve(umo=None)
+        if default is None:
+            return
         default_key = _route_key(default)
         effective = _route_key(routed)
         previous = _notice_state.get(session_key)
-
-        if previous is None:
-            _remember_notice(session_key, default_key, effective)
-            if effective == default_key:
-                return ""
-            verb = "请求失败" if exc is not None else "暂不可用"
-            return (
-                f"主模型 {_describe_route(default)} {verb}{_notice_reason(exc)}，"
-                f"本条由 {_describe_route(routed)} 回答"
-            )
-
-        prev_default, prev_effective, was_degraded = previous
-        if effective != default_key:
-            if was_degraded and prev_effective == effective:
-                return ""
-            _remember_notice(session_key, default_key, effective)
-            if was_degraded:
-                source = f"{prev_effective[0]}/{prev_effective[1]}"
-                return (
-                    f"备选 {source} 不可用{_notice_reason(exc)}，"
-                    f"本条由 {_describe_route(routed)} 回答"
-                )
-            return (
-                f"主模型 {_describe_route(default)} 请求失败{_notice_reason(exc)}，"
-                f"本条由 {_describe_route(routed)} 回答"
-            )
-
         _remember_notice(session_key, default_key, effective)
-        if was_degraded and prev_default == default_key:
-            return f"主模型 {_describe_route(default)} 已恢复，后续请求回到主模型"
-        return ""
+        if previous is None:
+            return
+        prev_default, prev_effective = previous
+        if (
+            effective == default_key
+            and prev_effective != prev_default
+            and prev_default == default_key
+        ):
+            await _emit_notice(
+                session_key,
+                f"主模型 {_describe_route(default)} 已恢复，已自动切回主模型",
+            )
 
     # ---------- 文本对话（非流式）----------
 
@@ -1035,6 +1043,7 @@ class LLMManagerProvider(Provider):
 
         attempted = 0
         last_exc: BaseException | None = None
+        prev_routed: dict[str, Any] | None = None
 
         for index, routed in enumerate(plan["candidates"]):
             if attempted >= plan["max_attempts"]:
@@ -1060,6 +1069,8 @@ class LLMManagerProvider(Provider):
                 continue
 
             attempted += 1
+            if track_notice:
+                await self._notice_before_attempt(umo, routed, prev_routed, last_exc)
             try:
                 backend = self._backend_for(
                     routed["source"], delegated_timeout, routed["model_name"]
@@ -1086,6 +1097,7 @@ class LLMManagerProvider(Provider):
                 if last_exc is None:
                     self._log_candidate_chain(plan)
                 last_exc = e
+                prev_routed = routed
                 continue
 
             try:
@@ -1094,10 +1106,7 @@ class LLMManagerProvider(Provider):
                 usage = None
             self._on_success(primary, routed, usage)
             if track_notice:
-                response = _attach_notice(
-                    response,
-                    self._success_notice(umo, routed, last_exc),
-                )
+                await self._notice_on_success(umo, routed)
             return response
 
         if last_exc is not None:
@@ -1148,6 +1157,7 @@ class LLMManagerProvider(Provider):
 
         attempted = 0
         last_exc: BaseException | None = None
+        prev_routed: dict[str, Any] | None = None
 
         for index, routed in enumerate(plan["candidates"]):
             if attempted >= plan["max_attempts"]:
@@ -1172,6 +1182,9 @@ class LLMManagerProvider(Provider):
                 continue
 
             attempted += 1
+            # 回执必须在首个 chunk 之前发出，才能早于 LLM 回复到达聊天
+            if track_notice:
+                await self._notice_before_attempt(umo, routed, prev_routed, last_exc)
             usage: dict[str, int] | None = None
             visible = False
             try:
@@ -1216,14 +1229,12 @@ class LLMManagerProvider(Provider):
                 if last_exc is None:
                     self._log_candidate_chain(plan)
                 last_exc = e
+                prev_routed = routed
                 continue
             else:
                 self._on_success(primary, routed, usage)
                 if track_notice:
-                    notice = self._success_notice(umo, routed, last_exc)
-                    if notice:
-                        prefix = "\n\n" if visible else ""
-                        yield prefix + "—— " + notice
+                    await self._notice_on_success(umo, routed)
                 return
 
         if last_exc is not None:

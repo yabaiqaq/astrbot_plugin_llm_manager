@@ -30,6 +30,8 @@ class FakeBackend:
     calls: list[tuple[str, str, str]] = []
     kwargs_log: list[dict] = []
     instances: list["FakeBackend"] = []
+    #: 调用与回执的共享时间线，用于断言“回执早于 LLM 回复”
+    events: list[str] = []
 
     def __init__(self, cfg, settings) -> None:
         self.provider_config = dict(cfg)
@@ -45,6 +47,7 @@ class FakeBackend:
         FakeBackend.calls.append(
             ("text", str(self.provider_config.get("id", "")), model)
         )
+        FakeBackend.events.append(f"call:{model}")
         FakeBackend.kwargs_log.append(dict(kwargs))
         failure = FakeBackend.text_failures.get(model)
         if failure is not None:
@@ -60,6 +63,7 @@ class FakeBackend:
         FakeBackend.calls.append(
             ("stream", str(self.provider_config.get("id", "")), model)
         )
+        FakeBackend.events.append(f"call:{model}")
         FakeBackend.kwargs_log.append(dict(kwargs))
         failure = FakeBackend.stream_failures.get(model)
         if failure == "before":
@@ -97,8 +101,17 @@ class FailoverProviderTest(unittest.TestCase):
         FakeBackend.calls = []
         FakeBackend.kwargs_log = []
         FakeBackend.instances = []
+        FakeBackend.events = []
         manager_provider.reset_notice_state()
         manager_provider.set_degrade_notify(True)
+        self.notices: list[tuple[str, str]] = []
+
+        async def fake_sender(umo: str, text: str) -> None:
+            self.notices.append((umo, text))
+            FakeBackend.events.append("notice")
+
+        manager_provider.set_notice_sender(fake_sender)
+        self.addCleanup(manager_provider.set_notice_sender, None)
         self.provider = manager_provider.LLMManagerProvider(
             {"model": "main", "type": "llm_manager"}, {}
         )
@@ -207,8 +220,9 @@ class FailoverProviderTest(unittest.TestCase):
 
         chunks = asyncio.run(collect())
         strings = [c for c in chunks if isinstance(c, str)]
-        self.assertEqual(strings[0], "ok")
-        self.assertIn("本条由 A_通用/m2 回答", strings[-1])
+        self.assertEqual(strings, ["ok"])
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("已自动降级为 A_通用/m2", self.notices[0][1])
         self.assertEqual(
             [call[2] for call in FakeBackend.calls], ["m1", "m2"]
         )
@@ -320,14 +334,23 @@ class FailoverProviderTest(unittest.TestCase):
         FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
 
         reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
-        self.assertTrue(reply.startswith("answer"))
-        self.assertIn("—— 主模型 A_通用/m1 请求失败（HTTP 503）", reply)
-        self.assertIn("本条由 A_通用/m2 回答", reply)
+        self.assertEqual(reply, "answer")
+        self.assertEqual(len(self.notices), 1)
+        umo, text = self.notices[0]
+        self.assertEqual(umo, "s1")
+        self.assertIn("主模型 A_通用/m1 请求失败（HTTP 503）", text)
+        self.assertIn("已自动降级为 A_通用/m2", text)
+        self.assertNotIn("本条由", text)
+        # 回执必须早于备选模型的调用，也就早于 LLM 回复
+        self.assertEqual(FakeBackend.events, ["call:m1", "notice", "call:m2"])
 
         # 后续消息直接走降级目标，不再重复提示
         FakeBackend.calls = []
+        FakeBackend.events = []
+        self.notices.clear()
         reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
         self.assertEqual(reply, "answer")
+        self.assertEqual(self.notices, [])
 
     def test_degrade_notice_on_pool_cascade(self):
         self.enable_pool(mode="sticky")
@@ -336,10 +359,14 @@ class FailoverProviderTest(unittest.TestCase):
         asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
 
         FakeBackend.text_failures["m2"] = lambda: HTTPError(503)
+        self.notices.clear()
         reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
 
-        self.assertIn("备选 A_通用/m2 不可用（HTTP 503）", reply)
-        self.assertIn("本条由 B_通用/n1 回答", reply)
+        self.assertEqual(reply, "answer")
+        self.assertEqual(len(self.notices), 1)
+        text = self.notices[0][1]
+        self.assertIn("备选 A_通用/m2 不可用（HTTP 503）", text)
+        self.assertIn("已自动降级为 B_通用/n1", text)
 
     def test_degrade_notice_on_recovery(self):
         self.enable_pool(mode="sticky")
@@ -349,9 +376,13 @@ class FailoverProviderTest(unittest.TestCase):
 
         self.store.reset_cooldowns()
         FakeBackend.text_failures = {}
+        self.notices.clear()
         reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
 
-        self.assertIn("主模型 A_通用/m1 已恢复", reply)
+        self.assertEqual(reply, "answer")
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("主模型 A_通用/m1 已恢复", self.notices[0][1])
+        self.assertIn("已自动切回主模型", self.notices[0][1])
 
     def test_degrade_notice_can_be_disabled(self):
         self.enable_pool(mode="sticky")
@@ -362,6 +393,7 @@ class FailoverProviderTest(unittest.TestCase):
         reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
 
         self.assertEqual(reply, "answer")
+        self.assertEqual(self.notices, [])
         self.assertEqual(
             self.store.degraded_model(),
             {"instance_id": "A_通用", "model": "m2"},
@@ -373,16 +405,22 @@ class FailoverProviderTest(unittest.TestCase):
         FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
 
         first = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
-        self.assertIn("本条由 A_通用/m2 回答", first)
+        self.assertEqual(first, "answer")
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("已自动降级为 A_通用/m2", self.notices[0][1])
 
         # 主模型仍不可用：每轮都降级到同一个备选，不重复提示
+        self.notices.clear()
         second = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
         self.assertEqual(second, "answer")
+        self.assertEqual(self.notices, [])
 
         # 主模型恢复后提示一次
         FakeBackend.text_failures = {}
         third = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
-        self.assertIn("已恢复", third)
+        self.assertEqual(third, "answer")
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("已恢复", self.notices[0][1])
 
     def test_degrade_notice_skips_manual_session(self):
         self.enable_pool(mode="sticky")
@@ -392,8 +430,9 @@ class FailoverProviderTest(unittest.TestCase):
         reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
 
         self.assertEqual(reply, "answer")
+        self.assertEqual(self.notices, [])
 
-    def test_stream_appends_degrade_notice(self):
+    def test_stream_notice_sent_before_first_chunk(self):
         self.enable_pool(mode="sticky")
         FakeBackend.stream_failures["m1"] = "before"
 
@@ -404,12 +443,14 @@ class FailoverProviderTest(unittest.TestCase):
 
         text = "".join(c for c in asyncio.run(collect()) if isinstance(c, str))
 
-        self.assertTrue(text.startswith("ok"))
-        self.assertIn("—— 主模型 A_通用/m1 请求失败（HTTP 503）", text)
-        self.assertIn("本条由 A_通用/m2 回答", text)
+        self.assertEqual(text, "ok")
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("主模型 A_通用/m1 请求失败（HTTP 503）", self.notices[0][1])
+        self.assertIn("已自动降级为 A_通用/m2", self.notices[0][1])
+        self.assertEqual(FakeBackend.events, ["call:m1", "notice", "call:m2"])
 
-    def test_degrade_notice_appends_to_llm_response_chain(self):
-        """AstrBot 4.x 的 text_chat 返回 LLMResponse，提示要进入 result_chain。"""
+    def test_degrade_notice_leaves_llm_response_untouched(self):
+        """回执独立发送，不得改写 LLMResponse 的 result_chain 或正文。"""
         self.enable_pool(mode="sticky")
         response = SimpleNamespace(
             result_chain=SimpleNamespace(chain=[]),
@@ -421,19 +462,32 @@ class FailoverProviderTest(unittest.TestCase):
         result = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
 
         self.assertIs(result, response)
-        self.assertEqual(len(response.result_chain.chain), 1)
-        self.assertIn(
-            "主模型 A_通用/m1 请求失败（HTTP 503）",
-            response.result_chain.chain[-1].text,
-        )
+        self.assertEqual(response.result_chain.chain, [])
+        self.assertEqual(response._completion_text, "answer")
+        self.assertEqual(len(self.notices), 1)
 
     def test_degrade_notice_skipped_without_session(self):
-        """标题生成/图片描述等没有 umo 的调用不应被追加提示。"""
+        """标题生成/图片描述等没有 umo 的调用不应发回执。"""
         self.enable_pool(mode="sticky")
         FakeBackend.text_reply = "answer"
         FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
 
         reply = asyncio.run(self.provider.text_chat(prompt="hi"))
+
+        self.assertEqual(reply, "answer")
+        self.assertEqual(self.notices, [])
+
+    def test_notice_sender_failure_does_not_break_reply(self):
+        """平台发送失败只记日志，不能把对话搞挂。"""
+        self.enable_pool(mode="sticky")
+        FakeBackend.text_reply = "answer"
+        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+
+        async def broken(umo: str, text: str) -> None:
+            raise RuntimeError("platform unavailable")
+
+        manager_provider.set_notice_sender(broken)
+        reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
 
         self.assertEqual(reply, "answer")
 

@@ -33,12 +33,15 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star, StarTools, register
 
+from . import manager_provider as _manager_provider
 from .manager_provider import (
     LLMManagerProvider,
+    PROVIDER_IMPL_VERSION,
     PROVIDER_TYPE_NAME,
     get_store,
     set_degrade_notify,
     set_fallback_timeout,
+    set_notice_sender,
     set_store,
     set_verbose_logging,
 )
@@ -555,7 +558,7 @@ def _resolve_and_apply(
     return f"已全局切换到 [{item['num']}] {item['model']}（{item['instance_id']}）。"
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.1")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.2")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -566,22 +569,93 @@ class LLMManagerPlugin(Star):
         set_verbose_logging(bool(config.get("verbose_routing_log", True)))
         set_fallback_timeout(config.get("fallback_timeout_seconds", 120))
         set_degrade_notify(bool(config.get("fallback_notify", True)))
+        set_notice_sender(self._send_fallback_notice)
         _apply_fallback_config(store, config)
 
-        # 覆盖升级后 AstrBot 通常只重载入口模块，store.py / manager_provider.py
-        # 的旧类仍留在内存里；这里主动识别并提示，避免出现一堆看不懂的
-        # AttributeError 后误以为数据坏了。
+        self._rebuild_stale_provider()
+
+        # 兜底：若仍能读到旧版子模块的 Store 实现，说明热重载没换掉它们。
         problems = _store_api_problems(store)
         if problems:
             logger.error(
                 "[LLM Manager] 检测到旧版插件子模块仍在内存中（%s）。"
-                "覆盖升级后仅“重载插件”不会重新导入 store.py / manager_provider.py，"
                 "请完整停止并重启 AstrBot；backends.json 数据无需删除。",
                 "；".join(problems),
             )
         logger.info("LLM Manager 插件已加载，配置仓库：%s", data_dir / "backends.json")
 
+    def _rebuild_stale_provider(self) -> None:
+        """更新插件后主动重建仍在运行的旧 Provider 实例。
+
+        AstrBot 热重载会重新导入插件子模块，但 Provider 实例是启动时由
+        provider_manager 创建并缓存的（provider_insts / curr_provider_inst），
+        重载不会重建，聊天请求仍由旧代码处理。这里对比实例记录的实现版本
+        和模块对象，发现旧实例就调用 provider_manager.reload 重建，免去
+        完整重启。
+        """
+        manager = getattr(self.context, "provider_manager", None)
+        if manager is None:
+            return
+        stale: list[dict] = []
+        for inst in list(getattr(manager, "provider_insts", []) or []):
+            cfg = getattr(inst, "provider_config", None) or {}
+            if cfg.get("type") != PROVIDER_TYPE_NAME:
+                continue
+            if (
+                getattr(inst, "_impl_module", None) is _manager_provider
+                and getattr(inst, "_impl_version", None) == PROVIDER_IMPL_VERSION
+            ):
+                continue
+            stale.append(dict(cfg))
+        if not stale:
+            return
+        reload_fn = getattr(manager, "reload", None)
+        if not callable(reload_fn):
+            logger.error(
+                "[LLM Manager] 检测到旧 Provider 实例，但当前 AstrBot 版本不支持"
+                "自动重建；请完整停止并重启 AstrBot 后新版本才会生效。"
+            )
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.error(
+                "[LLM Manager] 检测到旧 Provider 实例但当前无事件循环；"
+                "请完整停止并重启 AstrBot 后新版本才会生效。"
+            )
+            return
+        for cfg in stale:
+            loop.create_task(self._reload_provider_instance(reload_fn, cfg))
+
+    async def _reload_provider_instance(self, reload_fn, provider_config: dict) -> None:
+        provider_id = str(provider_config.get("id") or "")
+        try:
+            await reload_fn(provider_config)
+        except Exception as e:  # noqa: BLE001
+            logger.error(
+                "[LLM Manager] 自动重建 Provider（%s）失败（%s）。请完整停止并重启 "
+                "AstrBot，否则聊天仍由旧版本代码处理。",
+                provider_id,
+                type(e).__name__,
+            )
+            return
+        logger.info(
+            "[LLM Manager] 检测到旧 Provider 实例（%s），已自动重建，无需完整重启。",
+            provider_id,
+        )
+
+    async def _send_fallback_notice(self, session: str, text: str) -> None:
+        """把故障转移回执作为独立消息发到会话，早于 LLM 回复。
+
+        走 context.send_message 而不是追加到回复正文：下游渲染插件（如
+        传话筒）只处理 LLM 响应，独立消息不会被画进图片或写入对话历史。
+        """
+        from astrbot.core.message.message_event_result import MessageChain
+
+        await self.context.send_message(session, MessageChain().message(text))
+
     async def terminate(self) -> None:
+        set_notice_sender(None)
         unregister_provider_adapter(PROVIDER_TYPE_NAME)
         _remove_provider_source_template(PROVIDER_TEMPLATE_KEY)
 
