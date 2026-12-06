@@ -14,7 +14,12 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
+import subprocess
 import tempfile
+import time
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
@@ -54,36 +59,309 @@ SUCCESS = "#52C41A"
 WARNING = "#FAAD14"
 
 # ---------- 字体 ----------
+_FONT_EXTS = (".otf", ".ttf", ".ttc")
 _CJK_FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJKsc-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
     "C:/Windows/Fonts/msyh.ttc",
     "C:/Windows/Fonts/simhei.ttf",
     "C:/Windows/Fonts/simsun.ttc",
 ]
-_FONT_CANDIDATES = [
-    *_CJK_FONT_CANDIDATES,
+_FALLBACK_FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 ]
+_FONT_CANDIDATES = [
+    *_CJK_FONT_CANDIDATES,
+    *_FALLBACK_FONT_CANDIDATES,
+]
+_DEFAULT_FONT_SEARCH_DIRS = [
+    str(Path(__file__).resolve().parent / "fonts"),
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+    os.path.expanduser("~/.local/share/fonts"),
+    os.path.expanduser("~/.fonts"),
+    "/System/Library/Fonts",
+    "/Library/Fonts",
+    os.path.expanduser("~/Library/Fonts"),
+]
 
+_extra_font_dirs: list[str] = []
 _font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+_font_cache_is_cjk = False
+_resolved_cjk_font: tuple[str, int] | None = None
+_cjk_miss_at: float | None = None
+_MISS_RETRY_SECONDS = 30.0
+_MAX_SCAN_FONTS = 500
+
+_SANS_CJK_HINTS = (
+    "sourcehansans", "notosanscjk", "notosanssc", "pingfang", "msyh",
+    "microsoftyahei", "misans", "harmonyos", "alibaba", "思源黑体", "黑体",
+)
+_SERIF_CJK_HINTS = (
+    "serif", "song", "simsun", "ming", "kai", "fangsong", "思源宋体", "宋体",
+)
+_OTHER_CJK_HINTS = (
+    "wqy", "microhei", "zenhei", "sarasa", "lxgw", "simhei",
+    "droidsansfallback", "heiti", "yahei", "gothic", "sourcehan", "noto",
+    "cjk", "han",
+)
+
+
+def set_extra_font_dirs(dirs: list[str | os.PathLike[str]]) -> None:
+    """设置优先扫描的额外字体目录（例如插件持久化数据目录 fonts/）。"""
+    global _extra_font_dirs
+    _extra_font_dirs = [str(d) for d in dirs if d]
+    reset_font_cache()
+
+
+def reset_font_cache() -> None:
+    """清空字体探测缓存。"""
+    global _font_cache_is_cjk, _resolved_cjk_font, _cjk_miss_at
+    _font_cache.clear()
+    _font_cache_is_cjk = False
+    _resolved_cjk_font = None
+    _cjk_miss_at = None
+
+
+def _font_priority(path: str) -> tuple[int, int, int, str]:
+    """为候选字体排序（值越小越优先）：优先简体无衬线常规体。"""
+    name = os.path.basename(path).lower()
+    compact = re.sub(r"[\s_\-]+", "", name)
+    tokens = set(re.split(r"[^a-z0-9\u4e00-\u9fff]+", name))
+
+    if any(hint in compact or hint in name for hint in _SANS_CJK_HINTS):
+        family = 0
+    elif any(hint in compact or hint in name for hint in _SERIF_CJK_HINTS):
+        family = 3
+    elif any(hint in compact or hint in name for hint in _OTHER_CJK_HINTS):
+        family = 1
+    elif tokens & {"zh", "cn", "sc", "hans", "chinese"} or any(
+        hint in path.lower() for hint in ("cjk", "chinese", "zh", "sourcehan")
+    ):
+        family = 2
+    else:
+        family = 4
+
+    variant = 0
+    if (
+        tokens & {"sc", "cn", "hans", "zh"}
+        or any(s in compact for s in ("cjksc", "sanssc", "sanscn", "hanssc", "hanscn"))
+    ):
+        variant -= 2
+    elif (
+        tokens & {"tc", "hk", "tw", "hant", "jp", "kr"}
+        or any(s in compact for s in ("cjkjp", "cjkkr", "cjktc", "cjkhk"))
+    ):
+        variant += 2
+
+    if "regular" in name or "normal" in name:
+        variant -= 3
+    elif "medium" in name:
+        variant -= 1
+    if any(w in name for w in ("bold", "semibold", "demibold")):
+        variant += 3
+    if any(w in name for w in ("light", "thin", "extralight", "ultralight")):
+        variant += 4
+    if any(w in name for w in ("heavy", "black", "extrabold", "ultrabold")):
+        variant += 5
+    if "italic" in name or "oblique" in name:
+        variant += 6
+    if "mono" in tokens:
+        variant += 1
+
+    ext_tie = 1 if name.endswith(".ttc") else 0
+    return (family, variant, ext_tie, path)
+
+
+def _pick_ttc_index(path: str) -> int:
+    """对 .ttc 字体集合尽量选中简体中文常规子字体，其余返回 0。"""
+    if not path.lower().endswith(".ttc"):
+        return 0
+    best_idx = 0
+    best_score: tuple[int, int] | None = None
+    for idx in range(8):
+        try:
+            font = ImageFont.truetype(path, 20, index=idx)
+            family, style = font.getname()
+        except Exception:  # noqa: BLE001
+            break
+        fam_l = str(family or "").lower()
+        sty_l = str(style or "").lower()
+        tokens = set(re.split(r"[^a-z0-9]+", fam_l))
+        if tokens & {"sc", "cn", "hans", "simplified"} or "yahei" in fam_l:
+            region = 0
+        elif tokens & {"tc", "hk", "jp", "kr", "hant"}:
+            region = 2
+        else:
+            region = 1
+        weight = 0 if ("regular" in sty_l or not sty_l) else 1
+        score = (region, weight)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx
+
+
+def _font_supports_cjk(path: str, index: int = 0) -> bool:
+    """验证字体文件确实能渲染中文字符（而非全退化为方块 .notdef）。"""
+    try:
+        font = ImageFont.truetype(path, 20, index=index)
+        missing = bytes(font.getmask("\u0378"))
+        samples = [bytes(font.getmask(ch)) for ch in ("中", "文", "降")]
+    except Exception:  # noqa: BLE001
+        return False
+    if any(not mask or not any(mask) for mask in samples):
+        return False
+    if len(set(samples)) < len(samples):
+        return False
+    if missing and any(mask == missing for mask in samples):
+        return False
+    return True
+
+
+def _fc_list_cjk_fonts() -> list[str]:
+    """通过 fontconfig（fc-list）查找系统登记的中文字体文件路径。"""
+    if not shutil.which("fc-list"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["fc-list", ":lang=zh", "-f", "%{file}\n"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    seen: set[str] = set()
+    results: list[str] = []
+    for raw in proc.stdout.splitlines():
+        path = raw.strip()
+        if not path or path in seen:
+            continue
+        if path.lower().endswith(_FONT_EXTS) and os.path.isfile(path):
+            seen.add(path)
+            results.append(path)
+    return results
+
+
+def _scan_font_dirs(dirs: list[str]) -> list[str]:
+    """递归扫描指定字体目录，返回全部 .otf/.ttf/.ttc 路径。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    for root_dir in dirs:
+        if not root_dir or not os.path.isdir(root_dir):
+            continue
+        try:
+            for cur_root, _, files in os.walk(root_dir):
+                for fname in files:
+                    if not fname.lower().endswith(_FONT_EXTS):
+                        continue
+                    full = os.path.join(cur_root, fname)
+                    if full in seen:
+                        continue
+                    seen.add(full)
+                    found.append(full)
+                    if len(found) >= _MAX_SCAN_FONTS:
+                        return found
+        except OSError:
+            continue
+    return found
+
+
+def _first_valid_cjk(paths: list[str]) -> tuple[str, int] | None:
+    for path in sorted(paths, key=_font_priority):
+        if not os.path.isfile(path):
+            continue
+        idx = _pick_ttc_index(path)
+        if _font_supports_cjk(path, idx):
+            return (path, idx)
+    return None
+
+
+def resolve_cjk_font() -> tuple[str, int] | None:
+    """查找可用的中文字体，返回 (路径, ttc索引)；未找到返回 None。
+
+    查找顺序：
+      1. 插件/数据目录 fonts/（便于 Docker 持久化自定义字体）
+      2. 常见系统固定路径
+      3. fontconfig `fc-list :lang=zh`（自动发现思源黑体等任意路径安装的中文字体）
+      4. 递归扫描常见字体目录（兜底无 fontconfig 或未运行 fc-cache 的容器）
+    """
+    global _resolved_cjk_font, _cjk_miss_at, _font_cache_is_cjk
+    if _resolved_cjk_font is not None and os.path.isfile(_resolved_cjk_font[0]):
+        return _resolved_cjk_font
+    if _cjk_miss_at is not None and (time.monotonic() - _cjk_miss_at) < _MISS_RETRY_SECONDS:
+        return None
+
+    checked: set[str] = set()
+
+    def _probe(candidates: list[str]) -> tuple[str, int] | None:
+        fresh = [p for p in candidates if p not in checked]
+        checked.update(fresh)
+        return _first_valid_cjk(fresh)
+
+    # 1. 额外自定义目录（如插件 data_dir/fonts）
+    result = _probe(_scan_font_dirs(_extra_font_dirs))
+    # 2. 常见路径快速命中
+    if result is None:
+        result = _probe([p for p in _CJK_FONT_CANDIDATES if os.path.isfile(p)])
+    # 3. fontconfig 登记的中文字体
+    if result is None:
+        result = _probe(_fc_list_cjk_fonts())
+    # 4. 递归扫描系统/用户字体目录
+    if result is None:
+        result = _probe(_scan_font_dirs(_DEFAULT_FONT_SEARCH_DIRS))
+
+    if result is not None:
+        _resolved_cjk_font = result
+        _cjk_miss_at = None
+        if not _font_cache_is_cjk:
+            _font_cache.clear()
+            _font_cache_is_cjk = True
+        return result
+
+    _resolved_cjk_font = None
+    _cjk_miss_at = time.monotonic()
+    return None
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    if size in _font_cache:
+    global _font_cache_is_cjk
+    cjk = resolve_cjk_font()
+    if size in _font_cache and (_font_cache_is_cjk or cjk is None):
         return _font_cache[size]
-    for path in _FONT_CANDIDATES:
+    if cjk is not None:
+        path, idx = cjk
+        try:
+            font = ImageFont.truetype(path, size, index=idx)
+            _font_cache[size] = font
+            _font_cache_is_cjk = True
+            return font
+        except Exception:  # noqa: BLE001
+            pass
+    for path in _FALLBACK_FONT_CANDIDATES:
         if os.path.exists(path):
             try:
                 font = ImageFont.truetype(path, size)
                 _font_cache[size] = font
+                _font_cache_is_cjk = False
                 return font
             except Exception:  # noqa: BLE001
                 continue
     font = ImageFont.load_default()
     _font_cache[size] = font
+    _font_cache_is_cjk = False
     return font
 
 
@@ -441,7 +719,7 @@ _TONE_STYLES = {
 
 def notice_font_available() -> bool:
     """是否有可显示中文的字体；没有时调用方应回退纯文本。"""
-    return any(os.path.exists(path) for path in _CJK_FONT_CANDIDATES)
+    return resolve_cjk_font() is not None
 
 
 def _hex_to_rgb(value: str | tuple[int, int, int]) -> tuple[int, int, int]:

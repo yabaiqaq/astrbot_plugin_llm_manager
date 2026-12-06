@@ -1,7 +1,9 @@
 """验证故障转移回执图片：内容以最终模型为主、尺寸正确、不泄露密钥。"""
 from __future__ import annotations
 
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -83,6 +85,89 @@ class NoticeRendererTest(unittest.TestCase):
         with patch.object(renderer, "notice_font_available", return_value=False):
             with self.assertRaises(RuntimeError):
                 renderer.render_notice_image({"rows": []})
+
+
+class CjkFontDiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        renderer.reset_font_cache()
+        renderer.set_extra_font_dirs([])
+
+    def tearDown(self):
+        renderer.set_extra_font_dirs([])
+        renderer.reset_font_cache()
+
+    def test_font_priority_prefers_source_han_sans_sc_regular(self):
+        candidates = [
+            "/usr/share/fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/SourceHanSerifSC-Regular.otf",
+            "/usr/share/fonts/SourceHanSansSC-Bold.otf",
+            "/usr/share/fonts/SourceHanSansSC-Light.otf",
+            "/usr/share/fonts/SourceHanSansJP-Regular.otf",
+            "/usr/share/fonts/SourceHanSansSC-Regular.otf",
+        ]
+        ordered = sorted(candidates, key=renderer._font_priority)
+        self.assertEqual(ordered[0], "/usr/share/fonts/SourceHanSansSC-Regular.otf")
+        self.assertLess(
+            ordered.index("/usr/share/fonts/SourceHanSansSC-Bold.otf"),
+            ordered.index("/usr/share/fonts/SourceHanSerifSC-Regular.otf"),
+        )
+        self.assertLess(
+            ordered.index("/usr/share/fonts/SourceHanSerifSC-Regular.otf"),
+            ordered.index("/usr/share/fonts/DejaVuSans.ttf"),
+        )
+
+    def test_font_supports_cjk_distinguishes_latin_and_cjk(self):
+        latin = Path("C:/Windows/Fonts/arial.ttf")
+        cjk = Path("C:/Windows/Fonts/msyh.ttc")
+        if not (latin.is_file() and cjk.is_file()):
+            self.skipTest("需要 Windows 示例字体 arial.ttf 与 msyh.ttc")
+        self.assertFalse(renderer._font_supports_cjk(str(latin)))
+        self.assertTrue(renderer._font_supports_cjk(str(cjk)))
+
+    def test_resolve_falls_back_to_fc_list_and_directory_scan(self):
+        real_cjk = renderer.resolve_cjk_font()
+        if real_cjk is None:
+            self.skipTest("当前环境没有可用的真实中文字体")
+        real_path = Path(real_cjk[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = Path(tmp) / "custom" / "source-han"
+            nested.mkdir(parents=True)
+            copied = nested / f"SourceHanSansSC-Regular{real_path.suffix}"
+            shutil.copy2(real_path, copied)
+
+            # 1. 固定路径不存在时，应通过 fc-list 发现任意路径的思源黑体
+            renderer.reset_font_cache()
+            with (
+                patch.object(renderer, "_CJK_FONT_CANDIDATES", []),
+                patch.object(renderer, "_DEFAULT_FONT_SEARCH_DIRS", []),
+                patch.object(renderer, "_fc_list_cjk_fonts", return_value=[str(copied)]),
+            ):
+                hit = renderer.resolve_cjk_font()
+                self.assertIsNotNone(hit)
+                self.assertEqual(Path(hit[0]), copied)
+
+            # 2. 无 fontconfig 时，应递归扫描目录并发现子目录里的思源黑体
+            renderer.reset_font_cache()
+            with (
+                patch.object(renderer, "_CJK_FONT_CANDIDATES", []),
+                patch.object(renderer, "_fc_list_cjk_fonts", return_value=[]),
+                patch.object(renderer, "_DEFAULT_FONT_SEARCH_DIRS", [tmp]),
+            ):
+                hit = renderer.resolve_cjk_font()
+                self.assertIsNotNone(hit)
+                self.assertEqual(Path(hit[0]), copied)
+
+            # 3. 额外字体目录（如 data_dir/fonts）优先级最高
+            renderer.set_extra_font_dirs([tmp])
+            with (
+                patch.object(renderer, "_CJK_FONT_CANDIDATES", []),
+                patch.object(renderer, "_fc_list_cjk_fonts", return_value=[]),
+                patch.object(renderer, "_DEFAULT_FONT_SEARCH_DIRS", []),
+            ):
+                hit = renderer.resolve_cjk_font()
+                self.assertIsNotNone(hit)
+                self.assertEqual(Path(hit[0]), copied)
 
 
 if __name__ == "__main__":

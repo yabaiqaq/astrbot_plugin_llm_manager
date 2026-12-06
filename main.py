@@ -53,10 +53,17 @@ from .store import DEFAULT_MODALITIES, Store
 
 # Pillow 仅影响卡片图片，不应阻断插件加载；缺失时回退纯文本。
 try:
-    from .renderer import render_catalog_image, render_notice_image
+    from .renderer import (
+        render_catalog_image,
+        render_notice_image,
+        resolve_cjk_font,
+        set_extra_font_dirs,
+    )
 except Exception as e:  # noqa: BLE001
     render_catalog_image = None
     render_notice_image = None
+    resolve_cjk_font = None
+    set_extra_font_dirs = None
     logger.warning("Pillow/renderer 不可用，卡片图片将回退纯文本：%s", e)
 
 PLUGIN_NAME = "astrbot_plugin_llm_manager"
@@ -559,12 +566,27 @@ def _resolve_and_apply(
     return f"已全局切换到 [{item['num']}] {item['model']}（{item['instance_id']}）。"
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.3")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.4")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config = config
         data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+        if set_extra_font_dirs is not None:
+            font_dirs = [data_dir / "fonts"]
+            if data_dir.parent.name == "plugin_data":
+                font_dirs.append(data_dir.parent.parent / "fonts")
+            set_extra_font_dirs(font_dirs)
+        if resolve_cjk_font is not None:
+            font_hit = resolve_cjk_font()
+            if font_hit:
+                logger.info("[LLM Manager] 卡片渲染中文字体：%s", font_hit[0])
+            else:
+                logger.warning(
+                    "[LLM Manager] 未发现可用中文字体，降级回执将回退纯文本；"
+                    "可在系统安装中文字体，或将 .ttf/.otf/.ttc 放入 %s",
+                    data_dir / "fonts",
+                )
         store = Store(data_dir / "backends.json")
         set_store(store)
         set_verbose_logging(bool(config.get("verbose_routing_log", True)))
@@ -668,14 +690,20 @@ class LLMManagerPlugin(Star):
             try:
                 img_path = render_notice_image(payload)
             except Exception as e:  # noqa: BLE001
-                logger.info(
-                    "[LLM Manager] 回执图片渲染失败，回退纯文本：%s",
+                logger.warning(
+                    "[LLM Manager] 回执图片渲染失败，回退纯文本：%s: %s",
                     type(e).__name__,
+                    e,
                 )
         if img_path:
             try:
                 chain = MessageChain().file_image(img_path)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "[LLM Manager] 回执图片消息构建失败，回退纯文本：%s: %s",
+                    type(e).__name__,
+                    e,
+                )
                 chain = MessageChain().message(text) if text else None
         elif text:
             chain = MessageChain().message(text)
