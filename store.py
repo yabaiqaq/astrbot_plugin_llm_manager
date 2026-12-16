@@ -591,14 +591,26 @@ class Store:
         return catalog
 
     def search_models(self, query: str) -> list[dict[str, Any]]:
-        """按模型名忽略大小写做子串匹配，多个关键词需全部命中，保留全局序号。"""
+        """模糊搜索模型目录（匹配模型名 / 提供商源唯一ID / 实例ID / 站名 / 接口地址）。
+
+        忽略大小写，空格分隔的多个关键词需全部命中（每个关键词命中上述任意字段即可），
+        保留全局序号。不搜索密钥或适配器类型。
+        """
         keywords = query.casefold().split()
         if not keywords:
             return []
-        return [
-            item for item in self.build_catalog()
-            if all(keyword in item["model"].casefold() for keyword in keywords)
-        ]
+        matched: list[dict[str, Any]] = []
+        for item in self.build_catalog():
+            fields = (
+                str(item.get("model", "")).casefold(),
+                str(item.get("instance_id", "")).casefold(),
+                str(item.get("source_id", "")).casefold(),
+                str(item.get("site", "")).casefold(),
+                str(item.get("api_base", "")).casefold(),
+            )
+            if all(any(keyword in field for field in fields) for keyword in keywords):
+                matched.append(item)
+        return matched
 
     def find_in_catalog(self, target: str) -> dict[str, Any] | None:
         """按 序号 / 完整路径(实例ID/模型ID) / 模型 ID / 实例 ID 解析目标（优先级从高到低）。"""

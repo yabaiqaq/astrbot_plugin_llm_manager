@@ -152,11 +152,57 @@ class StoreTest(unittest.TestCase):
         s.find_source("硅基流动")["enabled"] = False
         self.assertTrue(all(item["disabled"] for item in s.search_models("deepseek-v3")))
 
-    def test_search_models_only_matches_model_names(self):
+    def test_search_models_matches_source_instance_site_and_api_base(self):
         s = self.seed()
-        self.assertEqual(s.search_models("硅基流动"), [])
-        self.assertEqual(s.search_models("api.deepseek.com"), [])
-        self.assertEqual(s.search_models("通用"), [])
+        # 站名 / 源 ID
+        self.assertEqual([item["num"] for item in s.search_models("硅基流动")], [4])
+        # 接口地址
+        self.assertEqual([item["num"] for item in s.search_models("api.deepseek.com")], [1, 2, 3])
+        self.assertEqual([item["num"] for item in s.search_models("SILICONFLOW.CN")], [4])
+        # 实例 ID
+        self.assertEqual([item["num"] for item in s.search_models("通用")], [1, 2, 4])
+        self.assertEqual([item["num"] for item in s.search_models("deepseek_推理")], [3])
+        # 跨字段多关键词组合
+        self.assertEqual([item["num"] for item in s.search_models("硅基流动 qwen")], [4])
+        self.assertEqual([item["num"] for item in s.search_models("api.deepseek.com 推理")], [3])
+        self.assertEqual(s.search_models("硅基流动 reasoner"), [])
+        # 不匹配密钥与适配器类型
+        self.assertEqual(s.search_models("sk-a"), [])
+        self.assertEqual(s.search_models("openai_chat_completion"), [])
+
+    def test_search_models_matches_imported_provider_source_id(self):
+        self.store.import_from_astrbot_config({
+            "provider_sources": [
+                {
+                    "id": "String-GLM",
+                    "provider": "openai",
+                    "type": "openai_chat_completion",
+                    "api_base": "https://ai.qpcmqam.cn/v1",
+                    "key": ["sk-secret-1"],
+                    "enable": True,
+                },
+                {
+                    "id": "魔搭",
+                    "provider": "modelscope",
+                    "type": "openai_chat_completion",
+                    "api_base": "https://api-inference.modelscope.cn/v1",
+                    "key": ["sk-secret-2"],
+                    "enable": True,
+                },
+            ],
+            "provider": [
+                {"id": "p1", "provider_source_id": "String-GLM", "model": "glm-5.3-flash", "enable": True},
+                {"id": "p2", "provider_source_id": "魔搭", "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "enable": True},
+                {"id": "p3", "provider_source_id": "魔搭", "model": "Qwen/Qwen3.8-Flash-Next", "enable": True},
+            ],
+        })
+        self.assertEqual([i["model"] for i in self.store.search_models("string-glm")], ["glm-5.3-flash"])
+        self.assertEqual(
+            [i["model"] for i in self.store.search_models("魔搭 deepseek")],
+            ["deepseek-ai/DeepSeek-V4.1-Flash-1017"],
+        )
+        self.assertEqual([i["model"] for i in self.store.search_models("qpcmqam")], ["glm-5.3-flash"])
+        self.assertEqual(self.store.search_models("sk-secret-1"), [])
 
     def test_search_models_empty_and_no_match(self):
         self.assertEqual(self.store.search_models("deepseek"), [])

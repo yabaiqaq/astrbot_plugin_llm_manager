@@ -92,7 +92,15 @@ class SearchCommandTest(unittest.TestCase):
 
     def test_no_match(self):
         output, = self.run_command("nonexistent")
-        self.assertIn("未找到模型名匹配", output)
+        self.assertIn("未找到匹配", output)
+
+    def test_search_by_instance_and_api_base(self):
+        self.image_path.write_bytes(b"test-image")
+        self.assertEqual(self.run_command("站点_通用 other"), [("image", str(self.image_path))])
+        self.render.assert_called_once_with(
+            self.store, "test-session", catalog=self.store.search_models("站点_通用 other"),
+        )
+        self.assertEqual(len(self.store.search_models("example.com")), 2)
 
     def test_permission_denied(self):
         self.plugin._deny_if_not_admin = lambda event: "拒绝访问"

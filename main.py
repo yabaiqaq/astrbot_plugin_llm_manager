@@ -5,7 +5,7 @@
 
 指令集（全部以 /llmm 开头）：
   list    三级查看（默认图片卡片，-t 纯文本）
-  search  按模型名关键词模糊搜索
+  search  按模型名/提供商源ID/站名/地址模糊搜索
   use     全局/会话切换（序号/模型ID/实例ID）
   default 查看/设置全局默认
   add     新增一级源（站名 + base_url + key）
@@ -307,7 +307,7 @@ def _short_help() -> str:
         "查看 / 切换\n"
         "  /llmm ls            列表（卡片图片）\n"
         "  /llmm ls -t         列表（纯文本，可加关键词过滤）\n"
-        "  /llmm s <关键词>    搜索模型\n"
+        "  /llmm s <关键词>    搜索（模型/源ID/站点/地址）\n"
         "  /llmm u <序号>      全局切换\n"
         "  /llmm u <序号> -c   仅当前会话切换\n"
         "  /llmm u             查看当前生效模型\n"
@@ -355,7 +355,7 @@ def _full_help() -> str:
         "\n"
         "查看 / 切换\n"
         "  /llmm ls | list [关键词] [-t]      三级卡片；-t 纯文本\n"
-        "  /llmm s | search <关键词...>       模型名模糊搜索\n"
+        "  /llmm s | search <关键词...>       模糊搜索（模型/源ID/站点/地址）\n"
         "  /llmm u | use <序号|模型id|实例id> [-c]   切换；-c 仅本会话\n"
         "  /llmm u global                     清除会话切换\n"
         "  /llmm d | default <目标>           设置全局默认\n"
@@ -566,7 +566,7 @@ def _resolve_and_apply(
     return f"已全局切换到 [{item['num']}] {item['model']}（{item['instance_id']}）。"
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.4")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.5")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -855,7 +855,7 @@ class LLMManagerPlugin(Star):
 
     @llmm.command("search")
     async def llm_search(self, event: AstrMessageEvent, arg: str = ""):
-        """/llmm search <模型名关键词>  模糊搜索模型，多个关键词需全部命中。"""
+        """/llmm search <关键词...>  模糊搜索模型、提供商源ID、站名或接口地址。"""
         deny = self._deny_if_not_admin(event)
         if deny is not None:
             yield deny
@@ -864,9 +864,10 @@ class LLMManagerPlugin(Star):
         query = " ".join(_command_argv(event, "search", arg)).strip()
         if not query:
             yield event.plain_result(
-                "用法：/llmm s <模型名关键词>\n"
+                "用法：/llmm s <关键词...>\n"
+                "支持匹配：模型名、提供商源 ID / 实例 ID、站名、接口地址\n"
                 "例：/llmm s deepseek\n"
-                "例：/llmm s qwen 72b（多个关键词需全部命中，忽略大小写）"
+                "例：/llmm s 魔搭 deepseek（多个关键词需全部命中，支持跨字段组合）"
             )
             return
 
@@ -874,7 +875,7 @@ class LLMManagerPlugin(Star):
         items = store.search_models(query)
         if not items:
             yield event.plain_result(
-                f"未找到模型名匹配 {query!r} 的模型。\n"
+                f"未找到匹配 {query!r} 的模型或提供商源。\n"
                 "可缩短关键词重试，或用 /llmm ls 查看已导入的模型。"
             )
             return
