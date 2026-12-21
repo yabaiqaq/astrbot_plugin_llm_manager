@@ -566,7 +566,63 @@ def _resolve_and_apply(
     return f"已全局切换到 [{item['num']}] {item['model']}（{item['instance_id']}）。"
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.1.5")
+_TOOL_BLOCKED_COMMANDS = frozenset({
+    "add", "rm", "remove", "del", "delete",
+    "import", "resync", "group", "model", "enable", "disable",
+})
+_TOOL_MAX_TEXT_CHARS = 3500
+_TOOL_MAX_LIST_INLINE = 25
+_TOOL_MAX_SEARCH_LINES = 30
+
+
+def _parse_tool_command(raw: str) -> tuple[str, list[str]]:
+    """把自然语言工具传入的指令文本归一化为 (子命令, 参数列表)。"""
+    text = str(raw or "").strip()
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ("`", "'", '"'):
+        text = text[1:-1].strip()
+    tokens = text.split()
+    if not tokens:
+        return "", []
+    head = tokens[0].lstrip("/／#!").casefold()
+    if head in ("llmm", "llm_manager"):
+        tokens = tokens[1:]
+    if not tokens:
+        return "", []
+    sub = tokens[0].lstrip("/／#!").casefold()
+    return sub, tokens[1:]
+
+
+def _truncate_tool_text(text: str, limit: int = _TOOL_MAX_TEXT_CHARS) -> str:
+    """限制返回给 LLM 的纯文本长度，避免超长模型列表挤占上下文。"""
+    if len(text) <= limit:
+        return text
+    return (
+        text[:limit].rstrip()
+        + "\n...（输出较长已截断，请改用 search <关键词> 精准查找或直接调用 list 发送图片卡片）"
+    )
+
+
+class _ToolEventProxy:
+    """包装真实事件对象供已有指令处理器复用：隔离自然语言正文并捕获纯文本结果。"""
+
+    def __init__(self, event: AstrMessageEvent, synthetic_message: str) -> None:
+        self._event = event
+        self.message_str = synthetic_message
+        self.unified_msg_origin = getattr(event, "unified_msg_origin", "")
+
+    def is_admin(self):
+        attr = getattr(self._event, "is_admin", None)
+        return attr() if callable(attr) else attr
+
+    def get_sender_id(self) -> str:
+        fn = getattr(self._event, "get_sender_id", None)
+        return str(fn()) if callable(fn) else ""
+
+    def plain_result(self, text: str) -> str:
+        return str(text)
+
+
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.0")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -2028,3 +2084,276 @@ class LLMManagerPlugin(Star):
         argv = _alias_argv(event, ("h", "help"), arg)
         async for result in self.llm_help(event, " ".join(argv)):
             yield result
+
+    # ---------- LLM 自然语言工具 ----------
+
+    async def _send_tool_image(self, event: AstrMessageEvent, img_path: str) -> bool:
+        """在 LLM 工具执行期间将生成的卡片图片直接发送到当前会话。"""
+        from astrbot.core.message.message_event_result import MessageChain
+
+        chain = MessageChain().file_image(img_path)
+        send_fn = getattr(event, "send", None)
+        if callable(send_fn):
+            try:
+                await send_fn(chain)
+                return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "[LLM Manager] 工具卡片经 event.send 发送失败，尝试回退 context.send_message：%s: %s",
+                    type(e).__name__,
+                    e,
+                )
+        umo = getattr(event, "unified_msg_origin", "")
+        ctx_send = getattr(self.context, "send_message", None)
+        if umo and callable(ctx_send):
+            try:
+                await ctx_send(umo, chain)
+                return True
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "[LLM Manager] 工具卡片经 context.send_message 发送失败：%s: %s",
+                    type(e).__name__,
+                    e,
+                )
+        return False
+
+    async def _tool_run_list(
+        self, event: AstrMessageEvent, store: Store, args: list[str]
+    ) -> str:
+        umo = getattr(event, "unified_msg_origin", "")
+        text_only = "-t" in args
+        kw = " ".join(t for t in args if t != "-t").strip()
+
+        if text_only:
+            lines = [_render_tree(store, umo)]
+            if kw:
+                lines = [
+                    ln for ln in lines[0].split("\n")
+                    if kw.lower() in ln.lower() or ln.startswith("🔗") or ln.startswith("——")
+                ]
+                if len(lines) <= 2:
+                    return f"未匹配到含 {kw!r} 的后端/实例/模型。"
+            return _truncate_tool_text("\n".join(lines))
+
+        if kw:
+            return await self._tool_run_search(event, store, [kw])
+
+        sent_image = False
+        img_error = ""
+        if render_catalog_image is not None:
+            img_path = None
+            try:
+                img_path = render_catalog_image(store, umo)
+                sent_image = await self._send_tool_image(event, img_path)
+                if not sent_image:
+                    img_error = "会话发送图片接口不可用或发送失败"
+            except Exception as e:  # noqa: BLE001
+                img_error = f"{type(e).__name__}: {e}"
+                logger.warning("[LLM Manager] 工具渲染列表图片失败，回退纯文本：%s", img_error)
+            finally:
+                if img_path:
+                    try:
+                        os.unlink(img_path)
+                    except OSError:
+                        pass
+        else:
+            img_error = "Pillow/renderer 不可用"
+
+        catalog = store.build_catalog()
+        if not sent_image:
+            return (
+                f"模型列表图片发送失败（{img_error}），以下为纯文本摘要：\n"
+                + _truncate_tool_text(_render_tree(store, umo))
+            )
+
+        routed = store.resolve(umo=umo)
+        cur_line = "当前生效：（未配置可用模型）"
+        if routed:
+            cur_inst = routed["instance"]["id"]
+            cur_model = routed["model_name"]
+            cur_num = None
+            for item in catalog:
+                if item["instance_id"] == cur_inst and item["model"] == cur_model:
+                    cur_num = item["num"]
+                    break
+            badge = f"[{cur_num}] " if cur_num is not None else ""
+            cur_line = f"当前生效：{badge}{cur_model}（{cur_inst}）"
+
+        lines = [
+            f"模型列表卡片图片已直接发送到当前会话（共 {len(store.sources())} 个源 / {len(catalog)} 个模型）。",
+            cur_line,
+        ]
+        if 0 < len(catalog) <= _TOOL_MAX_LIST_INLINE:
+            for item in catalog:
+                dis = "（停用）" if item["disabled"] else ""
+                lines.append(
+                    f"[{item['num']}] {item['model']}（{item['instance_id']}）{dis}"
+                )
+        lines.append(
+            "提示：卡片图片已展示给用户，请简短告知即可，无需逐条复述完整列表；"
+            "若需查找具体模型或提供商源的序号以执行切换/测速/备选操作，请调用 search <关键词>。"
+        )
+        return "\n".join(lines)
+
+    async def _tool_run_search(
+        self, event: AstrMessageEvent, store: Store, args: list[str]
+    ) -> str:
+        query = " ".join(args).strip()
+        if not query:
+            return (
+                "用法：search <关键词...>（支持匹配模型名、提供商源 ID / 实例 ID、"
+                "站名、接口地址，多关键词可跨字段组合）"
+            )
+        items = store.search_models(query)
+        if not items:
+            return (
+                f"未找到匹配 {query!r} 的模型或提供商源。"
+                "可缩短关键词重试，或调用 list 查看全部模型。"
+            )
+
+        umo = getattr(event, "unified_msg_origin", "")
+        sent_image = False
+        img_error = ""
+        if render_catalog_image is not None:
+            img_path = None
+            try:
+                img_path = render_catalog_image(store, umo, catalog=items)
+                sent_image = await self._send_tool_image(event, img_path)
+                if not sent_image:
+                    img_error = "会话发送图片接口不可用或发送失败"
+            except Exception as e:  # noqa: BLE001
+                img_error = f"{type(e).__name__}: {e}"
+                logger.warning("[LLM Manager] 工具渲染搜索图片失败，回退纯文本：%s", img_error)
+            finally:
+                if img_path:
+                    try:
+                        os.unlink(img_path)
+                    except OSError:
+                        pass
+        else:
+            img_error = "Pillow/renderer 不可用"
+
+        routed = store.resolve(umo=umo)
+        summary_lines: list[str] = []
+        for item in items[:_TOOL_MAX_SEARCH_LINES]:
+            status = "（停用）" if item["disabled"] else ""
+            if (
+                not item["disabled"]
+                and routed
+                and item["instance_id"] == routed["instance"]["id"]
+                and item["model"] == routed["model_name"]
+            ):
+                status += " ● 使用中"
+            summary_lines.append(
+                f"[{item['num']}] {item['model']}（{item['instance_id']}）"
+                f"{_modality_mark(item['modalities'])}{status}"
+            )
+        if len(items) > _TOOL_MAX_SEARCH_LINES:
+            summary_lines.append(
+                f"... 其余 {len(items) - _TOOL_MAX_SEARCH_LINES} 条已省略，完整结果见卡片图片。"
+            )
+
+        if sent_image:
+            return (
+                f"搜索 {query!r} 共 {len(items)} 条匹配，结果卡片图片已直接发送到当前会话。\n"
+                + "\n".join(summary_lines)
+                + "\n提示：卡片图片已展示给用户，请简短回复即可，勿逐条复述完整列表；"
+                "若管理员要求切换/测速/加入备选，请直接使用上述 [序号] 继续调用本工具。"
+            )
+        return (
+            f"搜索 {query!r} 共 {len(items)} 条匹配"
+            f"（卡片图片未发送：{img_error}，以下为纯文本结果）：\n"
+            + "\n".join(summary_lines)
+        )
+
+    async def _run_tool_text_command(
+        self,
+        event: AstrMessageEvent,
+        canonical: str,
+        handler,
+        args: list[str],
+    ) -> str:
+        arg_str = " ".join(args)
+        synthetic = f"/llmm {canonical} {arg_str}".strip()
+        proxy = _ToolEventProxy(event, synthetic)
+        outputs: list[str] = []
+        async for result in handler(proxy, arg_str):
+            if result is not None:
+                outputs.append(str(result))
+        return "\n".join(outputs).strip() or "指令已执行，无输出。"
+
+    @filter.llm_tool(name="llm_manager")
+    async def llm_manager_tool(
+        self, event: AstrMessageEvent, command: str = "", **kwargs
+    ) -> str:
+        """执行 LLM 供应商管理插件（/llmm）的日常管理指令，仅机器人管理员可用。当管理员用自然语言请求查看模型列表、搜索模型或提供商源、查看或切换当前模型、设置全局默认模型、测试模型连通性与延迟、查看 Token 消耗统计、查看或调整故障转移（开关、备选池增删调序、模式、尝试上限、冷却、检查、测速）时调用。
+
+        Args:
+            command(string): 要执行的 /llmm 子命令及参数（可省去 /llmm 前缀）。支持：list 或 ls [-t]（查看全部模型卡片）；search 或 s <关键词...>（按模型名/提供商源ID/站名/接口地址模糊搜索并获取序号，切换前不知道序号请先搜索）；use 或 u [序号|模型ID|实例ID|global] [-c]（无参数查当前模型，带目标全局切换，加 -c 仅本会话切换，global 恢复全局默认）；default 或 d [目标]（查看或设置全局默认）；test 或 t [目标...]（测速，无参数测当前，最多 10 个）；stats 或 st [1d|7d|30d|all]（Token 消耗排行）；fallback 或 f [on|off|add <目标...>|rm <池序号...>|mv <序号> <新位置>|mode transient|sticky|max 2-5|cd 0-3600|check|test]（故障转移日常管理，禁止 clear）；fc；ft；help。禁止执行 add/rm/import/resync/group/model/enable/disable/fallback clear。
+        """
+        if not self.config.get("enable_llm_tool", True):
+            return (
+                "自然语言指令工具已在插件配置中关闭（enable_llm_tool=false）。"
+                "请直接使用 /llmm 指令。"
+            )
+        if not self._is_bot_admin(event):
+            return "权限不足：LLM 供应商管理自然语言工具仅机器人管理员可用。"
+
+        sub, args = _parse_tool_command(command)
+        if not sub:
+            return (
+                "请提供要执行的日常指令，例如：list、search <关键词>、use [序号] [-c]、"
+                "default [序号]、test [序号...]、stats [7d]、fallback [on|off|add|rm|mv|mode|max|cd|check|test]。"
+            )
+
+        if sub in _TOOL_BLOCKED_COMMANDS:
+            logger.info("[LLM Manager] 自然语言工具拒绝受限指令：%s", sub)
+            return (
+                f"出于安全考虑，自然语言工具不支持执行 {sub!r}（涉及密钥、增删配置或修改后端结构）。"
+                "请管理员在聊天中手动发送对应的 /llmm 指令执行。"
+            )
+
+        if sub in ("fallback", "f") and args and args[0].lstrip("-").casefold() in ("clear", "清空"):
+            logger.info("[LLM Manager] 自然语言工具拒绝受限指令：fallback clear")
+            return (
+                "出于安全考虑，自然语言工具不支持清空故障转移备选池（fallback clear）。"
+                "请管理员在聊天中手动发送 /llmm f clear confirm 执行。"
+            )
+
+        logger.info(
+            "[LLM Manager] 自然语言工具执行：%s%s",
+            sub,
+            f" {' '.join(args)}" if args else "",
+        )
+
+        store = get_store()
+        if sub in ("list", "ls", "l"):
+            return await self._tool_run_list(event, store, args)
+        if sub in ("search", "s"):
+            return await self._tool_run_search(event, store, args)
+
+        dispatch = {
+            "use": ("use", self.llm_use, args),
+            "u": ("use", self.llm_use, args),
+            "default": ("default", self.llm_default, args),
+            "d": ("default", self.llm_default, args),
+            "stats": ("stats", self.llm_stats, args),
+            "st": ("stats", self.llm_stats, args),
+            "test": ("test", self.llm_test, args),
+            "t": ("test", self.llm_test, args),
+            "fallback": ("fallback", self.llm_fallback, args),
+            "f": ("fallback", self.llm_fallback, args),
+            "ft": ("fallback", self.llm_fallback, ["test", *args]),
+            "fc": ("fallback", self.llm_fallback, ["check", *args]),
+            "help": ("help", self.llm_help, args),
+            "h": ("help", self.llm_help, args),
+        }
+        entry = dispatch.get(sub)
+        if entry is None:
+            return (
+                f"未知指令 {sub!r}。自然语言工具支持的日常指令："
+                "list/ls、search/s、use/u、default/d、test/t、stats/st、"
+                "fallback/f（不含 clear）、fc、ft、help。"
+            )
+        canonical, handler, mapped_args = entry
+        return await self._run_tool_text_command(event, canonical, handler, mapped_args)
