@@ -25,6 +25,7 @@ MODULE_CONSTANTS = {
     "_TOOL_MAX_LIST_INLINE",
     "_TOOL_MAX_SEARCH_LINES",
     "_TOOL_MAX_SILENT_LINES",
+    "_PUBLIC_TEST_COOLDOWN_SECONDS",
 }
 MODULE_HELPERS = {
     "_command_argv", "_alias_argv", "_fallback_usage", "_short_help",
@@ -37,7 +38,8 @@ PLUGIN_METHODS = {
     "_is_bot_admin", "_is_allowed", "_deny_if_not_admin",
     "llm_use", "llm_default", "llm_fallback", "llm_stats", "llm_test", "llm_help",
     "_send_tool_image", "_tool_run_list", "_tool_run_search",
-    "_run_tool_text_command", "llm_manager_tool",
+    "_run_tool_text_command", "_tool_format_current_model",
+    "_tool_test_current_model", "llm_manager_tool",
 }
 
 
@@ -109,6 +111,7 @@ def load_tool_env(store, render_fn, logs):
         "asyncio": asyncio,
         "inspect": __import__("inspect"),
         "os": os,
+        "time": __import__("time"),
         "get_store": lambda: store,
         "render_catalog_image": render_fn,
         "logger": SimpleNamespace(
@@ -209,18 +212,65 @@ class LLMToolTest(unittest.TestCase):
         self.assertIn("command(string):", doc)
         self.assertIn("send_image(boolean):", doc)
 
-    def test_non_admin_always_denied_even_when_admin_only_false(self):
-        self.plugin.config["admin_only"] = False
+    def test_non_admin_can_only_query_and_test_current_model(self):
+        # 即使 admin_only=True，非管理员也可查当前模型 & 测速当前模型
+        self.plugin.config["admin_only"] = True
         ev = self.make_event(is_admin=False, sender_id="normal-user")
-        out = self.run_tool("use 2", event=ev)
-        self.assertIn("仅机器人管理员可用", out)
-        # 默认模型不应被改动
+
+        out_cur = self.run_tool("use", event=ev)
+        self.assertIn("当前生效模型：m1（A_通用）", out_cur)
+        self.assertNotIn("group-1", out_cur)  # 不暴露内部 umo
+
+        out_cur_alias = self.run_tool("/llmm u", event=ev)
+        self.assertIn("当前生效模型：m1（A_通用）", out_cur_alias)
+
+        # 全局降级时也能如实告知当前降级模型
+        self.store.set_degraded("魔搭_默认", "deepseek-ai/DeepSeek-V4.1")
+        out_deg = self.run_tool("u", event=ev)
+        self.assertIn("deepseek-ai/DeepSeek-V4.1", out_deg)
+        self.store.clear_degraded()
+
+        # 非管理员可测速当前模型，且有防刷屏冷却
+        out_test = self.run_tool("test", event=ev)
+        self.assertIn("当前使用：[1] m1（A_通用）", out_test)
+        self.assertIn("连通正常", out_test)
+        out_test_again = self.run_tool("t", event=ev)
+        self.assertIn("刚刚已测速过当前模型", out_test_again)
+
+        # 其他所有指令（包括带参数的 use/test 以及 admin_only=False 时）均拒绝
+        self.plugin.config["admin_only"] = False
+        denied_cmds = [
+            "use 2",
+            "u 2 -c",
+            "use global",
+            "test 2",
+            "t 1 2",
+            "list",
+            "ls",
+            "search deepseek",
+            "default",
+            "default 2",
+            "stats",
+            "fallback",
+            "ft",
+            "fc",
+            "help",
+            "add X https://x.example/v1 sk-123",
+            "",
+        ]
+        for cmd in denied_cmds:
+            out = self.run_tool(cmd, event=ev)
+            self.assertIn("仅机器人管理员可用", out, msg=f"non-admin should be denied: {cmd!r}")
+        # 默认模型未被改动
         self.assertEqual(self.store.data["default_model"], "m1")
 
     def test_config_switch_disables_tool(self):
         self.plugin.config["enable_llm_tool"] = False
-        out = self.run_tool("use")
-        self.assertIn("enable_llm_tool=false", out)
+        out_admin = self.run_tool("use")
+        self.assertIn("enable_llm_tool=false", out_admin)
+        ev_user = self.make_event(is_admin=False, sender_id="normal-user")
+        out_user = self.run_tool("use", event=ev_user)
+        self.assertIn("enable_llm_tool=false", out_user)
 
     def test_blocked_commands_and_no_secret_leak(self):
         blocked_cases = [

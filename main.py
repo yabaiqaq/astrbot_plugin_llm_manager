@@ -574,6 +574,7 @@ _TOOL_MAX_TEXT_CHARS = 3500
 _TOOL_MAX_LIST_INLINE = 25
 _TOOL_MAX_SEARCH_LINES = 30
 _TOOL_MAX_SILENT_LINES = 60
+_PUBLIC_TEST_COOLDOWN_SECONDS = 10.0
 
 
 def _coerce_bool(value, default: bool = False) -> bool:
@@ -638,7 +639,7 @@ class _ToolEventProxy:
         return str(text)
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.1")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.2")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -2339,6 +2340,77 @@ class LLMManagerPlugin(Star):
                 outputs.append(str(result))
         return "\n".join(outputs).strip() or "指令已执行，无输出。"
 
+    def _tool_format_current_model(
+        self, event: AstrMessageEvent, store: Store
+    ) -> str:
+        """供非管理员通过自然语言查询当前生效模型（不暴露内部 umo 与管理提示）。"""
+        umo = getattr(event, "unified_msg_origin", "")
+        routed = store.resolve(umo=umo)
+        if routed is None:
+            return "尚未配置可用模型。"
+        override = store.get_conversation_override(umo)
+        degraded = store.degraded_model() if override is None else None
+        lines = [
+            f"当前生效模型：{routed['model_name']}（{routed['instance']['id']}）",
+        ]
+        if override:
+            lines.append("来源：当前会话独立切换")
+        elif degraded:
+            lines.append(
+                f"当前处于故障转移降级状态，实际由备用模型 "
+                f"{degraded['model']}（{degraded['instance_id']}）处理"
+            )
+        else:
+            lines.append("来源：全局默认")
+        return "\n".join(lines)
+
+    async def _tool_test_current_model(
+        self, event: AstrMessageEvent, store: Store
+    ) -> str:
+        """供非管理员通过自然语言测速当前生效模型（带轻量冷却防刷屏）。"""
+        umo = getattr(event, "unified_msg_origin", "") or "__global__"
+        cooldowns = getattr(self, "_public_test_last", None)
+        if not isinstance(cooldowns, dict):
+            cooldowns = {}
+            self._public_test_last = cooldowns
+        now = time.monotonic()
+        last = cooldowns.get(umo)
+        if last is not None and (now - last) < _PUBLIC_TEST_COOLDOWN_SECONDS:
+            remain = max(1, int(_PUBLIC_TEST_COOLDOWN_SECONDS - (now - last) + 0.999))
+            return f"刚刚已测速过当前模型，请 {remain} 秒后再试。"
+
+        routed = store.resolve(umo=umo)
+        if routed is None:
+            return "尚未配置任何可用模型。"
+        cooldowns[umo] = now
+
+        cur_num = "?"
+        for c in store.build_catalog():
+            if (
+                c["instance_id"] == routed["instance"]["id"]
+                and c["model"] == routed["model_name"]
+            ):
+                cur_num = c["num"]
+                break
+        item = {
+            "num": cur_num,
+            "model": routed["model_name"],
+            "instance_id": routed["instance"]["id"],
+            "source_id": routed["source"]["id"],
+            "modalities": routed["model_entry"].get("modalities", []),
+            "disabled": False,
+        }
+        _, success, latency, error = await self._test_one_model(store, item)
+        if success:
+            return (
+                f"当前使用：[{cur_num}] {item['model']}（{item['instance_id']}）\n"
+                f"✅ 连通正常，耗时 {latency:.0f} ms"
+            )
+        return (
+            f"当前使用：[{cur_num}] {item['model']}（{item['instance_id']}）\n"
+            f"❌ 测试失败：{error}"
+        )
+
     @filter.llm_tool(name="llm_manager")
     async def llm_manager_tool(
         self,
@@ -2347,10 +2419,10 @@ class LLMManagerPlugin(Star):
         send_image: bool = False,
         **kwargs,
     ) -> str:
-        """执行 LLM 供应商管理插件（/llmm）的日常管理指令，仅机器人管理员可用。当管理员用自然语言请求查看模型列表、搜索模型或提供商源、查看或切换当前模型、设置全局默认模型、测试模型连通性与延迟、查看 Token 消耗统计、查看或调整故障转移（开关、备选池增删调序、模式、尝试上限、冷却、检查、测速）时调用。
+        """执行 LLM 供应商管理插件（/llmm）的日常管理指令。权限规则：查询当前模型（无参数的 use）与测速当前模型（无参数的 test）所有用户均可调用；其余全部指令（查看列表、搜索模型/源、切换模型、设置默认、指定模型测速、Token 统计、故障转移查看与调整等）仅机器人管理员可用。
 
         Args:
-            command(string): 要执行的 /llmm 子命令及参数（可省去 /llmm 前缀）。支持：list 或 ls [-t]（查看全部模型）；search 或 s <关键词...>（按模型名/提供商源ID/站名/接口地址模糊搜索并获取序号，自动忽略连字符与下划线）；use 或 u [序号|模型ID|实例ID|global] [-c]（查当前/全局切换/加 -c 仅本会话切换/global 恢复默认）；default 或 d [目标]（查看或设置全局默认）；test 或 t [目标...]（测速，无参数测当前，单次最多 10 个）；stats 或 st [1d|7d|30d|all]（Token 消耗排行）；fallback 或 f [on|off|add <目标...>|rm <池序号...>|mv <序号> <新位置>|mode transient|sticky|max 2-5|cd 0-3600|check|test]（故障转移日常管理，禁止 clear）；fc；ft；help。禁止执行 add/rm/import/resync/group/model/enable/disable/fallback clear。
+            command(string): 要执行的 /llmm 子命令及参数（可省去 /llmm 前缀）。所有人可用：use（无参数，查当前模型）、test（无参数，测速当前模型）。仅机器人管理员可用：list 或 ls [-t]（查看全部模型）；search 或 s <关键词...>（按模型名/提供商源ID/站名/接口地址模糊搜索并获取序号，自动忽略连字符与下划线）；use 或 u <序号|模型ID|实例ID|global> [-c]（切换模型或恢复默认）；default 或 d [目标]（查看或设置全局默认）；test 或 t <目标...>（测速指定模型，单次最多 10 个）；stats 或 st [1d|7d|30d|all]（Token 消耗排行）；fallback 或 f [on|off|add <目标...>|rm <池序号...>|mv <序号> <新位置>|mode transient|sticky|max 2-5|cd 0-3600|check|test]（故障转移日常管理，禁止 clear）；fc；ft；help。禁止执行 add/rm/import/resync/group/model/enable/disable/fallback clear。
             send_image(boolean): 是否向聊天发送列表/搜索卡片图片。仅当用户明确要求查看或展示模型列表、搜索结果时传 true；若只是为了后续切换、测速或调整故障转移而内部查询序号，必须传 false（静默查文本，不向聊天发图刷屏）。非 list/search 指令忽略此参数。
         """
         if not self.config.get("enable_llm_tool", True):
@@ -2358,10 +2430,24 @@ class LLMManagerPlugin(Star):
                 "自然语言指令工具已在插件配置中关闭（enable_llm_tool=false）。"
                 "请直接使用 /llmm 指令。"
             )
-        if not self._is_bot_admin(event):
-            return "权限不足：LLM 供应商管理自然语言工具仅机器人管理员可用。"
 
         sub, args = _parse_tool_command(command)
+        is_admin = self._is_bot_admin(event)
+        is_public_action = not args and sub in ("use", "u", "test", "t")
+
+        if not is_admin and not is_public_action:
+            return (
+                "权限不足：除查询当前模型（use）和测速当前模型（test）外，"
+                "其余 LLM 管理指令仅机器人管理员可用。"
+            )
+
+        if not is_admin:
+            logger.info("[LLM Manager] 自然语言公开工具执行：%s", sub)
+            store = get_store()
+            if sub in ("use", "u"):
+                return self._tool_format_current_model(event, store)
+            return await self._tool_test_current_model(event, store)
+
         if not sub:
             return (
                 "请提供要执行的日常指令，例如：list、search <关键词>、use [序号] [-c]、"

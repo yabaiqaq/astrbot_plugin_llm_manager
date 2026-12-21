@@ -591,7 +591,7 @@ A: v3.0.8 起 `sticky` 使用全局降级状态，`/llmm f mv` 会立即清除�
 - **会话切换键**：按 unified_msg_origin 保存；完整 umo 与短 session_id 互为后缀且只有唯一命中时，视为同一会话，设置与清除会合并旧键
 - **统计仓库**：同目录 `stats.jsonl`（每个成功请求只追加一行，避免整文件重写；旧版 `stats.json` 首次加载时自动迁移，原文件保留）。降级成功的请求会额外记录 `fallback_from`（原主模型），`/llmm st` 会显示「其中降级响应」次数
 - **插件配置**：WebUI 插件配置中 `admin_only`（默认开启）控制日常指令是否仅管理员可用；写操作始终仅管理员可用
-- **自然语言工具（v3.2.0+）**：注册了名为 `llm_manager` 的 LLM 工具（插件配置 `enable_llm_tool` 默认开启），机器人管理员可直接用自然语言让支持函数调用的模型查看列表、搜索模型/提供商源、切换模型、设置默认、测速、查看统计及调整故障转移；通过 `send_image` 参数区分静默查序号（默认 `false`，避免测速/切换前发图刷屏）与主动展示卡片（`true` 时直接发送卡片图片并返回精简摘要）。为防止群聊提示词注入，该工具**始终仅机器人管理员可用**（不受 `admin_only` 影响），且自动屏蔽 `add`/`rm`/`import`/`resync`/`group`/`model`/`enable`/`disable`/`fallback clear` 等含密钥或删改结构的指令
+- **自然语言工具（v3.2.0+）**：注册了名为 `llm_manager` 的 LLM 工具（插件配置 `enable_llm_tool` 默认开启）。所有成员均可用自然语言查询当前生效模型（无参 `use`）与测速当前模型（无参 `test`，非管理员每会话带 10 秒冷却防刷屏）；其余全部日常指令（查列表、搜模型/提供商源、切模型、设默认、指定模型测速、查统计、调整故障转移等）**始终仅机器人管理员可用**（不受 `admin_only` 影响），通过 `send_image` 参数区分静默查序号（默认 `false`）与主动发图卡片（`true`），并自动屏蔽 `add`/`rm`/`import`/`resync`/`group`/`model`/`enable`/`disable`/`fallback clear` 等含密钥或删改结构的指令
 - **故障转移默认值**：`fallback_mode`（`sticky`/`transient`，默认 `sticky`）与 `fallback_cooldown_seconds`（默认 120，0 关闭）在插件启动时写入；指令 `/llmm f mode|cd` 的改动是运行时行为，重启后仍以插件配置为准
 - **快速切换**：`fallback_timeout_seconds`（默认 120，0 表示沿用各源配置）仅在故障转移有可切换候选时生效——单次后端调用超时即降级，并向 AstrBot 核心传 `request_max_retries=1`，避免核心层重复重试拖慢降级
 - **降级回执**：`fallback_notify`（默认开启）在模型切换时发一张回执卡片，只强调最终选定的模型，中间跳过的候选合并成一栏；恢复时发“主模型已恢复”卡片。按会话记忆上次路由，同一降级目标不重复提示，回执不进回复正文；Pillow/中文字体不可用时回退纯文本。关闭后只写日志
