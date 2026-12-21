@@ -204,6 +204,17 @@ class StoreTest(unittest.TestCase):
         self.assertEqual([i["model"] for i in self.store.search_models("qpcmqam")], ["glm-5.3-flash"])
         self.assertEqual(self.store.search_models("sk-secret-1"), [])
 
+    def test_search_models_tolerates_hyphens_and_underscores(self):
+        self.store.add_source("Zhenhe", "https://zh.example/v1", "sk-1")
+        self.store.add_instance("Zhenhe", "gemini", ["gemini-3.8-flash", "gpt-4o-mini"])
+        # 省略或替换 - / _ 仍可一次命中
+        self.assertEqual([i["model"] for i in self.store.search_models("gemini3.8")], ["gemini-3.8-flash"])
+        self.assertEqual([i["model"] for i in self.store.search_models("gemini_3.8")], ["gemini-3.8-flash"])
+        self.assertEqual([i["model"] for i in self.store.search_models("gpt4o")], ["gpt-4o-mini"])
+        self.assertEqual([i["model"] for i in self.store.search_models("zhenhegemini")], ["gemini-3.8-flash", "gpt-4o-mini"])
+        # 保留小数点，避免 38 误匹配 3.8
+        self.assertEqual(self.store.search_models("gemini38"), [])
+
     def test_search_models_empty_and_no_match(self):
         self.assertEqual(self.store.search_models("deepseek"), [])
         s = self.seed()

@@ -24,12 +24,13 @@ MODULE_CONSTANTS = {
     "_TOOL_MAX_TEXT_CHARS",
     "_TOOL_MAX_LIST_INLINE",
     "_TOOL_MAX_SEARCH_LINES",
+    "_TOOL_MAX_SILENT_LINES",
 }
 MODULE_HELPERS = {
     "_command_argv", "_alias_argv", "_fallback_usage", "_short_help",
     "_setup_help", "_full_help", "_parse_pool_indexes", "_render_fallback",
     "_modality_mark", "_resolve_and_apply", "_render_tree",
-    "_parse_tool_command", "_truncate_tool_text",
+    "_parse_tool_command", "_truncate_tool_text", "_coerce_bool",
 }
 MODULE_CLASSES = {"_ToolEventProxy"}
 PLUGIN_METHODS = {
@@ -195,15 +196,18 @@ class LLMToolTest(unittest.TestCase):
             ev.send = send
         return ev
 
-    def run_tool(self, command: str, event=None, **extra) -> str:
+    def run_tool(self, command: str, event=None, send_image=False, **extra) -> str:
         ev = event if event is not None else self.make_event()
-        return asyncio.run(self.plugin.llm_manager_tool(ev, command, **extra))
+        return asyncio.run(
+            self.plugin.llm_manager_tool(ev, command, send_image=send_image, **extra)
+        )
 
     def test_decorator_and_docstring_schema(self):
         self.assertTrue(self.decorator_ok)
         doc = self.ns["llm_manager_tool"].__doc__ or ""
         self.assertIn("Args:", doc)
         self.assertIn("command(string):", doc)
+        self.assertIn("send_image(boolean):", doc)
 
     def test_non_admin_always_denied_even_when_admin_only_false(self):
         self.plugin.config["admin_only"] = False
@@ -256,8 +260,15 @@ class LLMToolTest(unittest.TestCase):
         out_back = self.run_tool("use global", event=ev)
         self.assertIn("已恢复到全局默认", out_back)
 
-    def test_list_sends_image_cleans_tempfile_and_returns_summary(self):
-        out = self.run_tool("ls")
+    def test_list_sends_image_only_when_requested(self):
+        # 默认 send_image=False：静默返回文本摘要，不往群里发图
+        out_silent = self.run_tool("ls")
+        self.assertEqual(self.sent_via_event, [])
+        self.assertIn("静默查询，未发送图片", out_silent)
+        self.assertIn("[1] m1（A_通用）", out_silent)
+
+        # send_image=True：发卡片图片并清理临时文件
+        out = self.run_tool("ls", send_image=True)
         self.assertEqual(len(self.sent_via_event), 1)
         kind, img_path = self.sent_via_event[0].items[0]
         self.assertEqual(kind, "image")
@@ -265,35 +276,51 @@ class LLMToolTest(unittest.TestCase):
         self.assertIn("卡片图片已直接发送到当前会话", out)
         self.assertIn("[1] m1（A_通用）", out)
 
+        # 字符串 "false" 也应正确解析为 False，不发图
+        self.run_tool("ls", send_image="false")
+        self.assertEqual(len(self.sent_via_event), 1)
+
     def test_list_falls_back_to_context_send_message(self):
         ev = self.make_event(send_error=RuntimeError("adapter has no reply"))
-        out = self.run_tool("list", event=ev)
+        out = self.run_tool("list", event=ev, send_image=True)
         self.assertEqual(len(self.sent_via_event), 0)
         self.assertEqual(len(self.sent_via_ctx), 1)
         self.assertEqual(self.sent_via_ctx[0][0], "group-1")
         self.assertIn("卡片图片已直接发送到当前会话", out)
 
     def test_list_text_only_and_renderer_fallback(self):
-        out_t = self.run_tool("ls -t deepseek")
+        # 显式 -t 即使传 send_image=True 也不发图
+        out_t = self.run_tool("ls -t deepseek", send_image=True)
         self.assertEqual(self.sent_via_event, [])
         self.assertIn("DeepSeek-V4.1", out_t)
 
         self.ns["render_catalog_image"] = None
-        out_fallback = self.run_tool("list")
+        out_fallback = self.run_tool("list", send_image=True)
         self.assertIn("图片发送失败", out_fallback)
         self.assertIn("DeepSeek-V4.1", out_fallback)
 
-    def test_search_sends_card_and_returns_index_for_chaining(self):
-        out = self.run_tool("search 魔搭 deepseek")
+    def test_search_silent_by_default_and_card_when_requested(self):
+        # 内部查序号（例如测速/切换前）默认静默，不刷屏发图
+        out_silent = self.run_tool("search 魔搭 deepseekv4")
+        self.assertEqual(self.sent_via_event, [])
+        self.assertIn("静默查询，未发送图片", out_silent)
+        self.assertIn("[3] deepseek-ai/DeepSeek-V4.1", out_silent)
+
+        # 用户明确要看搜索卡片时传 send_image=True 才发图
+        out = self.run_tool("search 魔搭 deepseek", send_image=True)
         self.assertEqual(len(self.sent_via_event), 1)
         self.assertIn("共 1 条匹配", out)
         self.assertIn("[3] deepseek-ai/DeepSeek-V4.1", out)
         self.assertFalse(self.rendered_paths[-1].exists())
 
-        # list 带关键词但不带 -t 自动按 search 卡片处理
-        out2 = self.run_tool("list 魔搭")
-        self.assertEqual(len(self.sent_via_event), 2)
+        # list 带关键词但不带 -t 自动按 search 处理并尊重 send_image
+        out2 = self.run_tool("list 魔搭", send_image=False)
+        self.assertEqual(len(self.sent_via_event), 1)
         self.assertIn("[3] deepseek-ai/DeepSeek-V4.1", out2)
+
+        out3 = self.run_tool("list 魔搭", send_image=True)
+        self.assertEqual(len(self.sent_via_event), 2)
+        self.assertIn("[3] deepseek-ai/DeepSeek-V4.1", out3)
 
     def test_daily_commands_default_stats_test_fallback_help(self):
         self.assertIn("全局默认已设为 [3]", self.run_tool("d 3"))

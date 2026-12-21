@@ -593,22 +593,36 @@ class Store:
     def search_models(self, query: str) -> list[dict[str, Any]]:
         """模糊搜索模型目录（匹配模型名 / 提供商源唯一ID / 实例ID / 站名 / 接口地址）。
 
-        忽略大小写，空格分隔的多个关键词需全部命中（每个关键词命中上述任意字段即可），
-        保留全局序号。不搜索密钥或适配器类型。
+        忽略大小写，并在匹配时容忍连字符 `-` 与下划线 `_` 差异（例如 `gemini3.8`
+        可命中 `gemini-3.8-flash`），同时保留 `.` 与 `/` 避免误匹配。空格分隔的
+        多个关键词需全部命中（每个关键词命中上述任意字段即可），保留全局序号。
+        不搜索密钥或适配器类型。
         """
         keywords = query.casefold().split()
         if not keywords:
             return []
+
+        def _compact(text: str) -> str:
+            return text.replace("-", "").replace("_", "")
+
+        kw_pairs = [(kw, _compact(kw)) for kw in keywords]
         matched: list[dict[str, Any]] = []
         for item in self.build_catalog():
-            fields = (
+            raw_fields = (
                 str(item.get("model", "")).casefold(),
                 str(item.get("instance_id", "")).casefold(),
                 str(item.get("source_id", "")).casefold(),
                 str(item.get("site", "")).casefold(),
                 str(item.get("api_base", "")).casefold(),
             )
-            if all(any(keyword in field for field in fields) for keyword in keywords):
+            field_pairs = [(f, _compact(f)) for f in raw_fields]
+            if all(
+                any(
+                    kw in raw or (norm_kw and norm_kw in norm_field)
+                    for raw, norm_field in field_pairs
+                )
+                for kw, norm_kw in kw_pairs
+            ):
                 matched.append(item)
         return matched
 

@@ -573,6 +573,22 @@ _TOOL_BLOCKED_COMMANDS = frozenset({
 _TOOL_MAX_TEXT_CHARS = 3500
 _TOOL_MAX_LIST_INLINE = 25
 _TOOL_MAX_SEARCH_LINES = 30
+_TOOL_MAX_SILENT_LINES = 60
+
+
+def _coerce_bool(value, default: bool = False) -> bool:
+    """宽容解析 LLM 传入的布尔参数（兼容 bool / 数字 / 字符串）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().casefold()
+        if lowered in ("true", "1", "yes", "on", "y"):
+            return True
+        if lowered in ("false", "0", "no", "off", "n", ""):
+            return False
+    return default
 
 
 def _parse_tool_command(raw: str) -> tuple[str, list[str]]:
@@ -622,7 +638,7 @@ class _ToolEventProxy:
         return str(text)
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.0")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.1")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -2118,7 +2134,12 @@ class LLMManagerPlugin(Star):
         return False
 
     async def _tool_run_list(
-        self, event: AstrMessageEvent, store: Store, args: list[str]
+        self,
+        event: AstrMessageEvent,
+        store: Store,
+        args: list[str],
+        *,
+        send_image: bool = False,
     ) -> str:
         umo = getattr(event, "unified_msg_origin", "")
         text_only = "-t" in args
@@ -2136,7 +2157,40 @@ class LLMManagerPlugin(Star):
             return _truncate_tool_text("\n".join(lines))
 
         if kw:
-            return await self._tool_run_search(event, store, [kw])
+            return await self._tool_run_search(
+                event, store, [kw], send_image=send_image
+            )
+
+        catalog = store.build_catalog()
+        routed = store.resolve(umo=umo)
+        cur_line = "当前生效：（未配置可用模型）"
+        if routed:
+            cur_inst = routed["instance"]["id"]
+            cur_model = routed["model_name"]
+            cur_num = None
+            for item in catalog:
+                if item["instance_id"] == cur_inst and item["model"] == cur_model:
+                    cur_num = item["num"]
+                    break
+            badge = f"[{cur_num}] " if cur_num is not None else ""
+            cur_line = f"当前生效：{badge}{cur_model}（{cur_inst}）"
+
+        if not send_image:
+            lines = [
+                f"共 {len(store.sources())} 个源 / {len(catalog)} 个模型（静默查询，未发送图片）。",
+                cur_line,
+            ]
+            for item in catalog[:_TOOL_MAX_SILENT_LINES]:
+                dis = "（停用）" if item["disabled"] else ""
+                lines.append(
+                    f"[{item['num']}] {item['model']}（{item['instance_id']}）{dis}"
+                )
+            if len(catalog) > _TOOL_MAX_SILENT_LINES:
+                lines.append(
+                    f"... 其余 {len(catalog) - _TOOL_MAX_SILENT_LINES} 条已省略，请用 search <关键词> 精准查找，"
+                    "或以 send_image=true 调用 list 发送完整卡片图片。"
+                )
+            return "\n".join(lines)
 
         sent_image = False
         img_error = ""
@@ -2159,25 +2213,11 @@ class LLMManagerPlugin(Star):
         else:
             img_error = "Pillow/renderer 不可用"
 
-        catalog = store.build_catalog()
         if not sent_image:
             return (
                 f"模型列表图片发送失败（{img_error}），以下为纯文本摘要：\n"
                 + _truncate_tool_text(_render_tree(store, umo))
             )
-
-        routed = store.resolve(umo=umo)
-        cur_line = "当前生效：（未配置可用模型）"
-        if routed:
-            cur_inst = routed["instance"]["id"]
-            cur_model = routed["model_name"]
-            cur_num = None
-            for item in catalog:
-                if item["instance_id"] == cur_inst and item["model"] == cur_model:
-                    cur_num = item["num"]
-                    break
-            badge = f"[{cur_num}] " if cur_num is not None else ""
-            cur_line = f"当前生效：{badge}{cur_model}（{cur_inst}）"
 
         lines = [
             f"模型列表卡片图片已直接发送到当前会话（共 {len(store.sources())} 个源 / {len(catalog)} 个模型）。",
@@ -2191,18 +2231,23 @@ class LLMManagerPlugin(Star):
                 )
         lines.append(
             "提示：卡片图片已展示给用户，请简短告知即可，无需逐条复述完整列表；"
-            "若需查找具体模型或提供商源的序号以执行切换/测速/备选操作，请调用 search <关键词>。"
+            "若需查找具体模型或提供商源的序号以执行切换/测速/备选操作，请调用 search <关键词>（send_image=false）。"
         )
         return "\n".join(lines)
 
     async def _tool_run_search(
-        self, event: AstrMessageEvent, store: Store, args: list[str]
+        self,
+        event: AstrMessageEvent,
+        store: Store,
+        args: list[str],
+        *,
+        send_image: bool = False,
     ) -> str:
         query = " ".join(args).strip()
         if not query:
             return (
                 "用法：search <关键词...>（支持匹配模型名、提供商源 ID / 实例 ID、"
-                "站名、接口地址，多关键词可跨字段组合）"
+                "站名、接口地址，多关键词可跨字段组合，自动忽略连字符与下划线）"
             )
         items = store.search_models(query)
         if not items:
@@ -2212,6 +2257,39 @@ class LLMManagerPlugin(Star):
             )
 
         umo = getattr(event, "unified_msg_origin", "")
+        routed = store.resolve(umo=umo)
+        max_lines = _TOOL_MAX_SEARCH_LINES if send_image else _TOOL_MAX_SILENT_LINES
+        summary_lines: list[str] = []
+        for item in items[:max_lines]:
+            status = "（停用）" if item["disabled"] else ""
+            if (
+                not item["disabled"]
+                and routed
+                and item["instance_id"] == routed["instance"]["id"]
+                and item["model"] == routed["model_name"]
+            ):
+                status += " ● 使用中"
+            summary_lines.append(
+                f"[{item['num']}] {item['model']}（{item['instance_id']}）"
+                f"{_modality_mark(item['modalities'])}{status}"
+            )
+        if len(items) > max_lines:
+            tail_hint = (
+                "完整结果见卡片图片。" if send_image
+                else "可增加关键词进一步缩小范围。"
+            )
+            summary_lines.append(
+                f"... 其余 {len(items) - max_lines} 条已省略，{tail_hint}"
+            )
+
+        if not send_image:
+            return (
+                f"搜索 {query!r} 共 {len(items)} 条匹配（静默查询，未发送图片）：\n"
+                + "\n".join(summary_lines)
+                + "\n可直接用上述 [序号] 执行 use / default / test / fallback；"
+                "仅当用户明确要求查看卡片时再传 send_image=true。"
+            )
+
         sent_image = False
         img_error = ""
         if render_catalog_image is not None:
@@ -2233,32 +2311,11 @@ class LLMManagerPlugin(Star):
         else:
             img_error = "Pillow/renderer 不可用"
 
-        routed = store.resolve(umo=umo)
-        summary_lines: list[str] = []
-        for item in items[:_TOOL_MAX_SEARCH_LINES]:
-            status = "（停用）" if item["disabled"] else ""
-            if (
-                not item["disabled"]
-                and routed
-                and item["instance_id"] == routed["instance"]["id"]
-                and item["model"] == routed["model_name"]
-            ):
-                status += " ● 使用中"
-            summary_lines.append(
-                f"[{item['num']}] {item['model']}（{item['instance_id']}）"
-                f"{_modality_mark(item['modalities'])}{status}"
-            )
-        if len(items) > _TOOL_MAX_SEARCH_LINES:
-            summary_lines.append(
-                f"... 其余 {len(items) - _TOOL_MAX_SEARCH_LINES} 条已省略，完整结果见卡片图片。"
-            )
-
         if sent_image:
             return (
                 f"搜索 {query!r} 共 {len(items)} 条匹配，结果卡片图片已直接发送到当前会话。\n"
                 + "\n".join(summary_lines)
-                + "\n提示：卡片图片已展示给用户，请简短回复即可，勿逐条复述完整列表；"
-                "若管理员要求切换/测速/加入备选，请直接使用上述 [序号] 继续调用本工具。"
+                + "\n提示：卡片图片已展示给用户，请简短回复即可，勿逐条复述完整列表。"
             )
         return (
             f"搜索 {query!r} 共 {len(items)} 条匹配"
@@ -2284,12 +2341,17 @@ class LLMManagerPlugin(Star):
 
     @filter.llm_tool(name="llm_manager")
     async def llm_manager_tool(
-        self, event: AstrMessageEvent, command: str = "", **kwargs
+        self,
+        event: AstrMessageEvent,
+        command: str = "",
+        send_image: bool = False,
+        **kwargs,
     ) -> str:
         """执行 LLM 供应商管理插件（/llmm）的日常管理指令，仅机器人管理员可用。当管理员用自然语言请求查看模型列表、搜索模型或提供商源、查看或切换当前模型、设置全局默认模型、测试模型连通性与延迟、查看 Token 消耗统计、查看或调整故障转移（开关、备选池增删调序、模式、尝试上限、冷却、检查、测速）时调用。
 
         Args:
-            command(string): 要执行的 /llmm 子命令及参数（可省去 /llmm 前缀）。支持：list 或 ls [-t]（查看全部模型卡片）；search 或 s <关键词...>（按模型名/提供商源ID/站名/接口地址模糊搜索并获取序号，切换前不知道序号请先搜索）；use 或 u [序号|模型ID|实例ID|global] [-c]（无参数查当前模型，带目标全局切换，加 -c 仅本会话切换，global 恢复全局默认）；default 或 d [目标]（查看或设置全局默认）；test 或 t [目标...]（测速，无参数测当前，最多 10 个）；stats 或 st [1d|7d|30d|all]（Token 消耗排行）；fallback 或 f [on|off|add <目标...>|rm <池序号...>|mv <序号> <新位置>|mode transient|sticky|max 2-5|cd 0-3600|check|test]（故障转移日常管理，禁止 clear）；fc；ft；help。禁止执行 add/rm/import/resync/group/model/enable/disable/fallback clear。
+            command(string): 要执行的 /llmm 子命令及参数（可省去 /llmm 前缀）。支持：list 或 ls [-t]（查看全部模型）；search 或 s <关键词...>（按模型名/提供商源ID/站名/接口地址模糊搜索并获取序号，自动忽略连字符与下划线）；use 或 u [序号|模型ID|实例ID|global] [-c]（查当前/全局切换/加 -c 仅本会话切换/global 恢复默认）；default 或 d [目标]（查看或设置全局默认）；test 或 t [目标...]（测速，无参数测当前，单次最多 10 个）；stats 或 st [1d|7d|30d|all]（Token 消耗排行）；fallback 或 f [on|off|add <目标...>|rm <池序号...>|mv <序号> <新位置>|mode transient|sticky|max 2-5|cd 0-3600|check|test]（故障转移日常管理，禁止 clear）；fc；ft；help。禁止执行 add/rm/import/resync/group/model/enable/disable/fallback clear。
+            send_image(boolean): 是否向聊天发送列表/搜索卡片图片。仅当用户明确要求查看或展示模型列表、搜索结果时传 true；若只是为了后续切换、测速或调整故障转移而内部查询序号，必须传 false（静默查文本，不向聊天发图刷屏）。非 list/search 指令忽略此参数。
         """
         if not self.config.get("enable_llm_tool", True):
             return (
@@ -2320,17 +2382,19 @@ class LLMManagerPlugin(Star):
                 "请管理员在聊天中手动发送 /llmm f clear confirm 执行。"
             )
 
+        want_image = _coerce_bool(send_image, default=False)
         logger.info(
-            "[LLM Manager] 自然语言工具执行：%s%s",
+            "[LLM Manager] 自然语言工具执行：%s%s (send_image=%s)",
             sub,
             f" {' '.join(args)}" if args else "",
+            want_image,
         )
 
         store = get_store()
         if sub in ("list", "ls", "l"):
-            return await self._tool_run_list(event, store, args)
+            return await self._tool_run_list(event, store, args, send_image=want_image)
         if sub in ("search", "s"):
-            return await self._tool_run_search(event, store, args)
+            return await self._tool_run_search(event, store, args, send_image=want_image)
 
         dispatch = {
             "use": ("use", self.llm_use, args),
