@@ -599,7 +599,7 @@ A: v3.0.8 起 `sticky` 使用全局降级状态，`/llmm f mv` 会立即清除�
 - **自动备份**：`/llmm resync` 前会生成 `backends.json.bak`；配置损坏时会重命名为 `backends.json.corrupt-<时间戳>` 保留现场
 - **全局降级状态**：`backends.json` 中的 `degraded`（实例 + 模型）记录 `sticky` 模式下当前共用的降级目标；主模型冷却结束、主模型成功、调整/删除备选池、关闭故障转移或切换为 `transient` 时自动清除
 - **冷却状态**：只保存在内存中，不写入磁盘，重启即清空；重启后全局降级也会在主模型首次探测成功时清除
-- 所有 API Key 只存在插件自己的 backends.json 中，不写入 AstrBot 配置
+- 所有 API Key 只存在插件自己的 backends.json 中，不写入 AstrBot 配置；测速与降级报错均自动脱敏（抹除密钥、URL、`api_base`、代理及敏感请求头），非管理员自然语言测速仅返回安全故障摘要
 
 ---
 

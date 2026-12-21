@@ -4,10 +4,12 @@ from __future__ import annotations
 import ast
 import asyncio
 import os
+import re
 import sys
 import tempfile
 import types
 import unittest
+import urllib.parse
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -26,12 +28,20 @@ MODULE_CONSTANTS = {
     "_TOOL_MAX_SEARCH_LINES",
     "_TOOL_MAX_SILENT_LINES",
     "_PUBLIC_TEST_COOLDOWN_SECONDS",
+    "_SENSITIVE_HEADER_KEYWORDS",
+    "_ERR_URL_RE",
+    "_ERR_QUERY_SECRET_RE",
+    "_ERR_BEARER_RE",
+    "_ERR_KEY_PREFIX_RE",
+    "_ERR_KV_SECRET_RE",
+    "_ERR_STATUS_RE",
 }
 MODULE_HELPERS = {
     "_command_argv", "_alias_argv", "_fallback_usage", "_short_help",
     "_setup_help", "_full_help", "_parse_pool_indexes", "_render_fallback",
     "_modality_mark", "_resolve_and_apply", "_render_tree",
     "_parse_tool_command", "_truncate_tool_text", "_coerce_bool",
+    "_sanitize_error_text", "_public_test_error_summary",
 }
 MODULE_CLASSES = {"_ToolEventProxy"}
 PLUGIN_METHODS = {
@@ -111,7 +121,9 @@ def load_tool_env(store, render_fn, logs):
         "asyncio": asyncio,
         "inspect": __import__("inspect"),
         "os": os,
+        "re": re,
         "time": __import__("time"),
+        "urllib": urllib,
         "get_store": lambda: store,
         "render_catalog_image": render_fn,
         "logger": SimpleNamespace(
@@ -392,6 +404,60 @@ class LLMToolTest(unittest.TestCase):
     def test_empty_and_unknown_command(self):
         self.assertIn("请提供要执行的日常指令", self.run_tool(""))
         self.assertIn("未知指令", self.run_tool("nonexistent_cmd"))
+
+    def test_error_sanitization_strips_keys_urls_hosts_and_proxies(self):
+        sanitize = self.ns["_sanitize_error_text"]
+        summarize = self.ns["_public_test_error_summary"]
+        source = {
+            "api_base": "https://secret-relay.example.org:8443/v1",
+            "key": ["sk-my-real-secret-9999", "AIzaSySecretKey1234567890"],
+            "proxy": "http://proxyuser:proxypass@10.9.8.7:7890",
+            "custom_headers": {"X-Api-Token": "tok-custom-header-secret"},
+        }
+        raw_err = RuntimeError(
+            "POST https://secret-relay.example.org:8443/v1/models?key=AIzaSySecretKey1234567890 "
+            "failed via http://proxyuser:proxypass@10.9.8.7:7890 "
+            "Authorization: Bearer sk-my-real-secret-9999 "
+            "header tok-custom-header-secret host secret-relay.example.org (HTTP 502)"
+        )
+        cleaned = sanitize(raw_err, source)
+        for leak in (
+            "sk-my-real-secret-9999",
+            "AIzaSySecretKey1234567890",
+            "proxyuser",
+            "proxypass",
+            "10.9.8.7",
+            "tok-custom-header-secret",
+            "secret-relay.example.org",
+        ):
+            self.assertNotIn(leak, cleaned)
+        self.assertIn("502", cleaned)
+
+        # 空文本的 TimeoutError 应转为可读类型名，且公开摘要为“超时或网络异常”
+        timeout_clean = sanitize(asyncio.TimeoutError(), source)
+        self.assertEqual(timeout_clean, "TimeoutError")
+        self.assertEqual(summarize(timeout_clean), "超时或网络异常")
+        self.assertEqual(summarize("HTTP 502 Bad Gateway"), "HTTP 502")
+        self.assertEqual(summarize("rate limit exceeded 429"), "HTTP 429（触发限流）")
+        self.assertEqual(summarize("invalid api key"), "鉴权或额度异常")
+        self.assertEqual(summarize("weird upstream dump xyz"), "请求失败（详情请由管理员查看日志）")
+
+    def test_public_test_failure_never_leaks_raw_error(self):
+        async def failing_test(store, item):
+            return (
+                item,
+                False,
+                0.0,
+                "upstream echo https://internal.corp/v1?key=AIzaSyLeakTest123456789 raw body",
+            )
+
+        self.plugin._test_one_model = failing_test
+        ev = self.make_event(is_admin=False, sender_id="normal-user")
+        out = self.run_tool("test", event=ev)
+        self.assertIn("请求失败（详情请由管理员查看日志）", out)
+        self.assertNotIn("internal.corp", out)
+        self.assertNotIn("AIzaSyLeakTest", out)
+        self.assertNotIn("raw body", out)
 
 
 if __name__ == "__main__":

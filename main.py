@@ -26,7 +26,9 @@ import copy
 import inspect
 import json
 import os
+import re
 import time
+import urllib.parse
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger
@@ -576,6 +578,121 @@ _TOOL_MAX_SEARCH_LINES = 30
 _TOOL_MAX_SILENT_LINES = 60
 _PUBLIC_TEST_COOLDOWN_SECONDS = 10.0
 
+_SENSITIVE_HEADER_KEYWORDS = ("auth", "key", "token", "secret", "cookie", "pass")
+_ERR_URL_RE = re.compile(r"(?:https?|socks5h?)://[^\s'\"<>)}\]]+", re.IGNORECASE)
+_ERR_QUERY_SECRET_RE = re.compile(
+    r"([?&](?:api_?key|key|token|access_token|secret|auth)=)[^&\s'\"<>)}\]]+",
+    re.IGNORECASE,
+)
+_ERR_BEARER_RE = re.compile(r"(\bBearer\s+)[A-Za-z0-9._\-+/=]{6,}", re.IGNORECASE)
+_ERR_KEY_PREFIX_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_\-]{8,}|AIza[0-9A-Za-z_\-]{12,}|gsk_[A-Za-z0-9_\-]{8,}"
+    r"|xai-[A-Za-z0-9_\-]{8,}|ms-[A-Za-z0-9_\-]{8,})\b"
+)
+_ERR_KV_SECRET_RE = re.compile(
+    r"((?:api[_-]?key|secret|access[_-]?token|authorization)\s*[:=]\s*['\"]?)"
+    r"[^\s'\",;)}\]]{6,}",
+    re.IGNORECASE,
+)
+_ERR_STATUS_RE = re.compile(r"(?<![\d.])([45]\d{2})(?![\d.])")
+
+
+def _sanitize_error_text(
+    exc_or_text: BaseException | str | None,
+    source: dict | None = None,
+    max_len: int = 240,
+) -> str:
+    """对测速等场景的报错文本脱敏：抹掉密钥、URL、api_base、代理和敏感请求头。"""
+    if exc_or_text is None:
+        return "未知错误"
+    if isinstance(exc_or_text, BaseException):
+        raw = str(exc_or_text).strip() or type(exc_or_text).__name__
+    else:
+        raw = str(exc_or_text).strip()
+    if not raw:
+        return "未知错误"
+
+    text = raw
+    if isinstance(source, dict):
+        secrets: list[str] = []
+        for k in source.get("key") or []:
+            ks = str(k or "").strip()
+            if len(ks) >= 4:
+                secrets.append(ks)
+                encoded = urllib.parse.quote(ks, safe="")
+                if encoded != ks:
+                    secrets.append(encoded)
+        for hk, hv in (source.get("custom_headers") or {}).items():
+            hvs = str(hv or "").strip()
+            if len(hvs) >= 4 and any(
+                w in str(hk).casefold() for w in _SENSITIVE_HEADER_KEYWORDS
+            ):
+                secrets.append(hvs)
+        for secret in sorted(set(secrets), key=len, reverse=True):
+            text = text.replace(secret, "***")
+
+        proxy = str(source.get("proxy") or "").strip()
+        if proxy:
+            text = text.replace(proxy, "<proxy>")
+        api_base = str(source.get("api_base") or "").strip()
+        if api_base:
+            text = text.replace(api_base, "<api_base>")
+            parsed = urllib.parse.urlparse(api_base)
+            for host in (parsed.netloc, parsed.hostname):
+                if host and len(host) >= 4:
+                    text = text.replace(host, "<api_host>")
+
+    text = _ERR_URL_RE.sub("<url>", text)
+    text = _ERR_QUERY_SECRET_RE.sub(r"\1***", text)
+    text = _ERR_BEARER_RE.sub(r"\1***", text)
+    text = _ERR_KEY_PREFIX_RE.sub("***", text)
+    text = _ERR_KV_SECRET_RE.sub(r"\1***", text)
+
+    text = " ".join(text.split())
+    if len(text) > max_len:
+        text = text[:max_len].rstrip() + "..."
+    return text
+
+
+def _public_test_error_summary(exc_or_text: BaseException | str | None) -> str:
+    """非管理员测速失败时的安全摘要：仅返回故障类别或 HTTP 状态码，不回传原始报错。"""
+    if exc_or_text is None:
+        return "请求失败（详情请由管理员查看日志）"
+    text = str(exc_or_text).strip()
+    if text in ("源或实例被停用",):
+        return text
+    lowered = text.casefold()
+    if any(
+        w in lowered
+        for w in (
+            "timeout", "timed out", "connect", "connection",
+            "network", "dns", "eof", "reset by peer", "ssl",
+            "超时", "连接", "网络",
+        )
+    ):
+        return "超时或网络异常"
+    if any(w in lowered for w in ("429", "rate limit", "too many requests", "限流")):
+        return "HTTP 429（触发限流）"
+    if any(
+        w in lowered
+        for w in (
+            "unauthorized", "invalid api key", "authentication",
+            "insufficient", "quota", "balance", "billing", "额度", "鉴权",
+        )
+    ):
+        return "鉴权或额度异常"
+    match = _ERR_STATUS_RE.search(text)
+    if match:
+        return f"HTTP {match.group(1)}"
+    if any(w in lowered for w in ("not found", "does not exist", "model_not_found")):
+        return "模型不可用"
+    if any(
+        w in lowered
+        for w in ("server error", "bad gateway", "service unavailable", "overloaded")
+    ):
+        return "服务端错误"
+    return "请求失败（详情请由管理员查看日志）"
+
 
 def _coerce_bool(value, default: bool = False) -> bool:
     """宽容解析 LLM 传入的布尔参数（兼容 bool / 数字 / 字符串）。"""
@@ -639,7 +756,7 @@ class _ToolEventProxy:
         return str(text)
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.2")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.3")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -1443,7 +1560,8 @@ class LLMManagerPlugin(Star):
             results = []
             for i, result in enumerate(raw_results):
                 if isinstance(result, Exception):
-                    results.append((targets[i], False, 0.0, str(result)))
+                    src = store.find_source(targets[i].get("source_id", ""))
+                    results.append((targets[i], False, 0.0, _sanitize_error_text(result, src)))
                 else:
                     results.append(result)
 
@@ -1949,7 +2067,7 @@ class LLMManagerPlugin(Star):
             cost = (time.time() - start) * 1000
             return (item, True, cost, None)
         except Exception as e:
-            return (item, False, 0.0, str(e))
+            return (item, False, 0.0, _sanitize_error_text(e, source))
 
     @llmm.command("test")
     async def llm_test(
@@ -2046,7 +2164,8 @@ class LLMManagerPlugin(Star):
         results = []
         for i, r in enumerate(raw_results):
             if isinstance(r, Exception):
-                results.append((items[i], False, 0.0, str(r)))
+                src = store.find_source(items[i].get("source_id", ""))
+                results.append((items[i], False, 0.0, _sanitize_error_text(r, src)))
             else:
                 results.append(r)
 
@@ -2408,7 +2527,7 @@ class LLMManagerPlugin(Star):
             )
         return (
             f"当前使用：[{cur_num}] {item['model']}（{item['instance_id']}）\n"
-            f"❌ 测试失败：{error}"
+            f"❌ 测试失败：{_public_test_error_summary(error)}"
         )
 
     @filter.llm_tool(name="llm_manager")
