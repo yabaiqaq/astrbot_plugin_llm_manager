@@ -32,7 +32,7 @@ _PLUGIN_NAME = "astrbot_plugin_llm_manager"
 
 #: Provider 实现版本标记。AstrBot 只会重建插件模块、不会重建已缓存的
 #: Provider 实例；插件加载时对比该标记即可识别“还在跑旧代码”的实例。
-PROVIDER_IMPL_VERSION = 4
+PROVIDER_IMPL_VERSION = 5
 
 #: 模块级 Store 单例，由插件 Star 初始化时注入
 _store: Store | None = None
@@ -253,11 +253,23 @@ _MODEL_MISSING_PATTERNS = (
     "model not found", "model_not_found", "unknown model", "invalid model",
     "no such model", "does not exist", "模型不存在", "模型未找到",
 )
+_MODEL_UNAVAILABLE_PATTERNS = (
+    "model_unavailable", "model is unavailable", "model unavailable",
+    "model_blocked", "model blocked", "per-model cooldown", "model cooldown",
+    "model rate limit", "try another model", "no available channel",
+    "no available account", "无可用渠道", "没有可用渠道", "模型不可用",
+    "模型冷却", "当前分组上游负载",
+)
 _AUTH_QUOTA_PATTERNS = (
     "invalid api key", "incorrect api key", "authentication", "unauthorized",
     "permission denied", "insufficient quota", "quota exceeded",
     "insufficient_quota", "insufficient balance", "billing",
     "欠费", "余额不足", "鉴权失败", "密钥无效",
+)
+_RATE_LIMIT_PATTERNS = (
+    "rate limit", "rate_limit", "too many requests",
+    "usage exceeds frequency", "exceeds frequency", "frequency limit",
+    "请求过于频繁", "频率限制", "触发限流", "调用频率",
 )
 _BAD_REQUEST_PATTERNS = (
     "invalid request", "invalid parameter", "bad request", "unprocessable",
@@ -266,12 +278,12 @@ _BAD_REQUEST_PATTERNS = (
 _SOURCE_RETRY_PATTERNS = (
     "timeout", "timed out", "time out", "connection", "connect error",
     "network", "dns", "ssl", "econnreset", "econnrefused", "enotfound",
-    "rate limit", "too many requests", "temporarily unavailable",
     "连接失败", "连接超时", "网络错误",
 )
 _MODEL_RETRY_PATTERNS = (
-    "overloaded", "service unavailable", "internal server error",
-    "bad gateway", "gateway timeout", "server error", "服务不可用",
+    "overloaded", "service unavailable", "temporarily unavailable",
+    "internal server error", "bad gateway", "gateway timeout",
+    "server error", "服务不可用", "负载已饱和", "负载过高",
 )
 
 
@@ -327,9 +339,25 @@ def _classify_error(exc: BaseException) -> tuple[bool, str, str]:
     if any(p in text for p in _MODEL_MISSING_PATTERNS):
         return True, "model", "model_not_found"
 
+    # 模型级不可用/冷却/无渠道（部分中转网关会包成 HTTP 400）：只冷却当前模型
+    if any(p in text for p in _MODEL_UNAVAILABLE_PATTERNS):
+        return True, "model", "model_unavailable"
+
     # 鉴权/欠费：同 key 的其他模型没意义，但换 source 可能有用
     if any(p in text for p in _AUTH_QUOTA_PATTERNS):
         return True, "source", "auth_or_quota"
+
+    # 限流/频控（如上游 6004 usage exceeds frequency 被网关包成 HTTP 400）
+    if any(p in text for p in _RATE_LIMIT_PATTERNS):
+        if code == 429:
+            return True, "source", "source_429"
+        return True, "model", "rate_limit"
+
+    # 服务端过载/不可用被网关误包成 HTTP 400 时仍应降级；真 5xx 留给下方保留精确状态码
+    if (code is None or not (500 <= code <= 599)) and any(
+        p in text for p in _MODEL_RETRY_PATTERNS
+    ):
+        return True, "model", "server_error"
 
     if code is not None:
         if code in (400, 413, 422):
@@ -398,6 +426,7 @@ _NOTICE_REASONS = {
     "auth_or_quota": "鉴权或额度异常",
     "auth": "鉴权失败",
     "model_not_found": "模型不可用",
+    "model_unavailable": "模型冷却或不可用",
     "server_error": "服务端错误",
     "context_length": "上下文超长",
     "content_policy": "内容被拒绝",

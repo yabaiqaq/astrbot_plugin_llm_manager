@@ -671,8 +671,24 @@ def _public_test_error_summary(exc_or_text: BaseException | str | None) -> str:
         )
     ):
         return "超时或网络异常"
-    if any(w in lowered for w in ("429", "rate limit", "too many requests", "限流")):
-        return "HTTP 429（触发限流）"
+    if any(
+        w in lowered
+        for w in (
+            "model_unavailable", "model is unavailable", "model_blocked",
+            "per-model cooldown", "no available channel", "无可用渠道",
+            "模型不可用", "模型冷却",
+        )
+    ):
+        return "模型冷却或不可用"
+    if any(
+        w in lowered
+        for w in (
+            "429", "rate limit", "rate_limit", "too many requests",
+            "usage exceeds frequency", "exceeds frequency", "frequency limit",
+            "限流", "频率限制", "请求过于频繁",
+        )
+    ):
+        return "HTTP 429（触发限流）" if "429" in lowered else "触发限流"
     if any(
         w in lowered
         for w in (
@@ -756,7 +772,7 @@ class _ToolEventProxy:
         return str(text)
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.3")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.4")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)

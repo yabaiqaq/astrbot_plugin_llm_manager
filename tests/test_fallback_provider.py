@@ -722,13 +722,81 @@ class FailoverProviderTest(unittest.TestCase):
 
         self.assertEqual(FakeBackend.instances[-1].provider_config["timeout"], 120)
 
+    def test_http_400_gateway_model_unavailable_falls_back_on_same_source(self):
+        class BadRequestError(HTTPError):
+            pass
+
+        self.enable_pool()
+        FakeBackend.text_failures["m1"] = lambda: BadRequestError(
+            400,
+            "Error code: 400 - {'error': {'code': 'model_unavailable', "
+            "'gateway_hint': 'model_blocked: 1 account(s) cooling down; "
+            "upstream: 6004 model rate limit', "
+            "'message': 'model is unavailable on every account (per-model cooldown), "
+            "try another model', 'type': 'api_error'}}",
+        )
+
+        response = asyncio.run(
+            self.provider.text_chat(prompt="hi", session_id="s-400")
+        )
+        self.assertIsNotNone(response)
+        # 只冷却当前模型，同源备选 m2 仍应被立即尝试并成功
+        self.assertEqual([call[2] for call in FakeBackend.calls], ["m1", "m2"])
+        self.assertTrue(self.store.is_cooling("A_通用", "m1", "A"))
+        self.assertFalse(self.store.is_cooling("A_通用", "m2", "A"))
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("模型冷却或不可用", self.notices[0][1]["text"])
+
 
 class ErrorClassifierTest(unittest.TestCase):
     def test_status_codes(self):
         self.assertEqual(_classify_error(HTTPError(503))[:2], (True, "model"))
+        self.assertEqual(_classify_error(HTTPError(502, "502 Bad Gateway")), (True, "model", "server_502"))
         self.assertEqual(_classify_error(HTTPError(401))[:2], (True, "source"))
+        self.assertEqual(_classify_error(HTTPError(429, "rate limit exceeded")), (True, "source", "source_429"))
         self.assertEqual(_classify_error(HTTPError(404))[:2], (True, "model"))
         self.assertEqual(_classify_error(HTTPError(400))[:2], (False, ""))
+
+    def test_gateway_wrapped_http_400_errors(self):
+        class BadRequestError(HTTPError):
+            pass
+
+        # 中转网关把模型冷却/频控/无渠道包成 HTTP 400 时应触发模型级降级
+        self.assertEqual(
+            _classify_error(
+                BadRequestError(
+                    400,
+                    "{'error': {'code': 'model_unavailable', "
+                    "'message': 'model is unavailable on every account (per-model cooldown)'}}",
+                )
+            ),
+            (True, "model", "model_unavailable"),
+        )
+        self.assertEqual(
+            _classify_error(
+                BadRequestError(400, '{"code":6004,"msg":"usage exceeds frequency limit"}')
+            ),
+            (True, "model", "rate_limit"),
+        )
+        self.assertEqual(
+            _classify_error(BadRequestError(400, "当前分组无可用渠道")),
+            (True, "model", "model_unavailable"),
+        )
+        self.assertEqual(
+            _classify_error(BadRequestError(400, "upstream service overloaded")),
+            (True, "model", "server_error"),
+        )
+        # 真正参数错误 / 上下文超长 / 内容安全仍不重试
+        self.assertEqual(
+            _classify_error(BadRequestError(400, "invalid parameter: temperature")),
+            (False, "", "bad_request"),
+        )
+        self.assertFalse(
+            _classify_error(BadRequestError(400, "maximum context length exceeded"))[0]
+        )
+        self.assertFalse(
+            _classify_error(BadRequestError(400, "content policy violation"))[0]
+        )
 
     def test_message_patterns(self):
         self.assertFalse(_classify_error(ValueError("maximum context length exceeded"))[0])
