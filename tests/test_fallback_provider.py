@@ -5,6 +5,7 @@ import asyncio
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _astrbot_stub  # noqa: E402,F401
 
 from astrbot_plugin_llm_manager import manager_provider  # noqa: E402
-from astrbot_plugin_llm_manager.manager_provider import _classify_error  # noqa: E402
+from astrbot_plugin_llm_manager.manager_provider import (  # noqa: E402
+    _classify_error,
+    _extract_retry_after_seconds,
+)
 from astrbot_plugin_llm_manager.store import Store  # noqa: E402
 
 
@@ -26,8 +30,11 @@ class HTTPError(Exception):
 class FakeBackend:
     text_failures: dict[str, object] = {}
     stream_failures: dict[str, object] = {}
+    test_failures: dict[str, object] = {}
     text_reply: object | None = None
     calls: list[tuple[str, str, str]] = []
+    probes: list[str] = []
+    probe_gate: asyncio.Event | None = None
     kwargs_log: list[dict] = []
     instances: list["FakeBackend"] = []
     #: 调用与回执的共享时间线，用于断言“回执早于 LLM 回复”
@@ -76,6 +83,16 @@ class FakeBackend:
         )
 
     async def test(self) -> bool:
+        model = str(self.model)
+        FakeBackend.probes.append(model)
+        FakeBackend.events.append(f"probe:{model}")
+        if FakeBackend.probe_gate is not None:
+            await FakeBackend.probe_gate.wait()
+        failure = FakeBackend.test_failures.get(model)
+        if failure is None:
+            failure = FakeBackend.text_failures.get(model)
+        if failure is not None:
+            raise failure() if callable(failure) else failure
         return True
 
 
@@ -97,8 +114,11 @@ class FailoverProviderTest(unittest.TestCase):
         self.addCleanup(manager_provider.set_fallback_timeout, None)
         FakeBackend.text_failures = {}
         FakeBackend.stream_failures = {}
+        FakeBackend.test_failures = {}
         FakeBackend.text_reply = None
         FakeBackend.calls = []
+        FakeBackend.probes = []
+        FakeBackend.probe_gate = None
         FakeBackend.kwargs_log = []
         FakeBackend.instances = []
         FakeBackend.events = []
@@ -314,19 +334,89 @@ class FailoverProviderTest(unittest.TestCase):
             {"instance_id": "B_通用", "model": "n1"},
         )
 
-    def test_sticky_reverts_after_primary_recovers(self):
-        self.enable_pool(mode="sticky")
-        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
-        asyncio.run(self.provider.text_chat(prompt="hi", session_id="sess-1"))
+    def test_sticky_reverts_after_primary_background_probe_succeeds(self):
+        async def scenario():
+            self.enable_pool(mode="sticky")
+            FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+            await self.provider.text_chat(prompt="hi", session_id="sess-1")
+            self.assertEqual(self.store.degraded_model()["model"], "m2")
 
-        # 主模型冷却结束且已恢复：下一轮应自动回到主模型并清除全局降级
-        self.store.reset_cooldowns()
-        FakeBackend.text_failures = {}
-        FakeBackend.calls = []
-        asyncio.run(self.provider.text_chat(prompt="hi", session_id="sess-1"))
+            # 主模型冷却到期且已恢复：当前请求先秒走备用 m2，同时后台静默探活 m1
+            self.store.reset_cooldowns()
+            FakeBackend.text_failures = {}
+            FakeBackend.calls = []
+            FakeBackend.probes = []
+            await self.provider.text_chat(prompt="hi", session_id="sess-1")
+            self.assertEqual([call[2] for call in FakeBackend.calls], ["m2"])
 
-        self.assertEqual([call[2] for call in FakeBackend.calls], ["m1"])
-        self.assertIsNone(self.store.degraded_model())
+            # 等待后台探活完成：应自动清除降级并恢复主模型
+            if self.provider._probe_tasks:
+                await asyncio.gather(*list(self.provider._probe_tasks))
+            self.assertEqual(FakeBackend.probes, ["m1"])
+            self.assertIsNone(self.store.degraded_model())
+
+            # 下一轮直接回到主模型
+            FakeBackend.calls = []
+            await self.provider.text_chat(prompt="hi", session_id="sess-1")
+            self.assertEqual([call[2] for call in FakeBackend.calls], ["m1"])
+
+        asyncio.run(scenario())
+
+    def test_sticky_failed_background_probe_keeps_degrade_and_backs_off(self):
+        async def scenario():
+            self.enable_pool(mode="sticky")
+            FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+            await self.provider.text_chat(prompt="hi", session_id="sess-1")
+            self.assertEqual(self.store.fail_streak("A_通用", "m1", "A"), 1)
+
+            # 模拟第一轮冷却结束（保留连续失败计数，模拟真实时间流逝）
+            self.store._model_cooldowns.clear()
+            FakeBackend.calls = []
+            FakeBackend.probes = []
+
+            # 主模型依然故障：当前用户请求秒走 m2 无卡顿，后台探活失败后指数退避到 240s
+            await self.provider.text_chat(prompt="hi", session_id="sess-1")
+            self.assertEqual([call[2] for call in FakeBackend.calls], ["m2"])
+            if self.provider._probe_tasks:
+                await asyncio.gather(*list(self.provider._probe_tasks))
+
+            self.assertEqual(FakeBackend.probes, ["m1"])
+            self.assertEqual(self.store.degraded_model()["model"], "m2")
+            self.assertEqual(self.store.fail_streak("A_通用", "m1", "A"), 2)
+            self.assertGreater(self.store.cooldown_remaining("A_通用", "m1", "A"), 180)
+
+        asyncio.run(scenario())
+
+    def test_concurrent_requests_spawn_only_one_background_probe(self):
+        async def scenario():
+            self.enable_pool(mode="sticky")
+            FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+            await self.provider.text_chat(prompt="hi", session_id="sess-1")
+
+            self.store.reset_cooldowns()
+            FakeBackend.text_failures = {}
+            FakeBackend.calls = []
+            FakeBackend.probes = []
+            gate = asyncio.Event()
+            FakeBackend.probe_gate = gate
+
+            # 3 个会话并发到达：全部秒走备用，且只发起 1 次后台探活
+            await asyncio.gather(
+                self.provider.text_chat(prompt="hi", session_id="s1"),
+                self.provider.text_chat(prompt="hi", session_id="s2"),
+                self.provider.text_chat(prompt="hi", session_id="s3"),
+            )
+            self.assertEqual([call[2] for call in FakeBackend.calls], ["m2", "m2", "m2"])
+            self.assertEqual(len(self.provider._probe_tasks), 1)
+            self.assertTrue(self.store.is_probing("A_通用", "m1"))
+
+            gate.set()
+            await asyncio.gather(*list(self.provider._probe_tasks))
+            self.assertEqual(FakeBackend.probes, ["m1"])
+            self.assertFalse(self.store.is_probing("A_通用", "m1"))
+            self.assertIsNone(self.store.degraded_model())
+
+        asyncio.run(scenario())
 
     def test_degrade_notice_on_fallback_and_no_repeat(self):
         self.enable_pool(mode="sticky")
@@ -394,21 +484,32 @@ class FailoverProviderTest(unittest.TestCase):
         )
 
     def test_degrade_notice_on_recovery(self):
-        self.enable_pool(mode="sticky")
-        FakeBackend.text_reply = "answer"
-        FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
-        asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+        async def scenario():
+            self.enable_pool(mode="sticky")
+            FakeBackend.text_reply = "answer"
+            FakeBackend.text_failures["m1"] = lambda: HTTPError(503)
+            await self.provider.text_chat(prompt="hi", session_id="s1")
 
-        self.store.reset_cooldowns()
-        FakeBackend.text_failures = {}
-        self.notices.clear()
-        reply = asyncio.run(self.provider.text_chat(prompt="hi", session_id="s1"))
+            self.store.reset_cooldowns()
+            FakeBackend.text_failures = {}
+            self.notices.clear()
+            # 首次到期：当前请求走备用，同时后台探活成功并解除降级
+            reply1 = await self.provider.text_chat(prompt="hi", session_id="s1")
+            self.assertEqual(reply1, "answer")
+            self.assertEqual(self.notices, [])
+            if self.provider._probe_tasks:
+                await asyncio.gather(*list(self.provider._probe_tasks))
+            self.assertIsNone(self.store.degraded_model())
 
-        self.assertEqual(reply, "answer")
-        self.assertEqual(len(self.notices), 1)
-        text = self.notices[0][1]["text"]
-        self.assertIn("主模型 A_通用/m1 已恢复", text)
-        self.assertIn("已自动切回主模型", text)
+            # 下一轮切回主模型并发送绿色“主模型已恢复”回执
+            reply2 = await self.provider.text_chat(prompt="hi", session_id="s1")
+            self.assertEqual(reply2, "answer")
+            self.assertEqual(len(self.notices), 1)
+            text = self.notices[0][1]["text"]
+            self.assertIn("主模型 A_通用/m1 已恢复", text)
+            self.assertIn("已自动切回主模型", text)
+
+        asyncio.run(scenario())
 
     def test_degrade_notice_can_be_disabled(self):
         self.enable_pool(mode="sticky")
@@ -747,8 +848,46 @@ class FailoverProviderTest(unittest.TestCase):
         self.assertEqual(len(self.notices), 1)
         self.assertIn("模型冷却或不可用", self.notices[0][1]["text"])
 
+    def test_upstream_unblock_timestamp_sets_exact_cooldown(self):
+        class BadRequestError(HTTPError):
+            pass
+
+        self.enable_pool(mode="sticky")
+        unblock_at = (
+            datetime.now(timezone.utc) + timedelta(minutes=30)
+        ).isoformat(timespec="seconds")
+        FakeBackend.text_failures["m1"] = lambda: BadRequestError(
+            400,
+            f"{{'error': {{'code': 'model_unavailable', "
+            f"'gateway_hint': 'earliest unblock at {unblock_at}'}}}}",
+        )
+
+        asyncio.run(self.provider.text_chat(prompt="hi", session_id="s-unblock"))
+        remaining = self.store.cooldown_remaining("A_通用", "m1", "A")
+        self.assertGreaterEqual(remaining, 1700)
+        self.assertLessEqual(remaining, 1850)
+
 
 class ErrorClassifierTest(unittest.TestCase):
+    def test_extract_retry_after_seconds(self):
+        base = datetime(2026, 12, 25, 14, 44, 0, tzinfo=timezone(timedelta(hours=8)))
+        iso_err = RuntimeError(
+            "gateway_hint: earliest unblock at 2026-12-25T16:28:06+08:00"
+        )
+        self.assertEqual(_extract_retry_after_seconds(iso_err, now=base), 6246)
+
+        hdr_err = RuntimeError("429")
+        hdr_err.response = SimpleNamespace(headers={"Retry-After": "300"})
+        self.assertEqual(_extract_retry_after_seconds(hdr_err, now=base), 300)
+
+        en_err = RuntimeError("Please try again in 5 minutes.")
+        self.assertEqual(_extract_retry_after_seconds(en_err, now=base), 300)
+
+        zh_err = RuntimeError("模型限流，1小时44分后解封")
+        self.assertEqual(_extract_retry_after_seconds(zh_err, now=base), 6240)
+
+        past_err = RuntimeError("earliest unblock at 2026-12-25T14:00:00+08:00")
+        self.assertIsNone(_extract_retry_after_seconds(past_err, now=base))
     def test_status_codes(self):
         self.assertEqual(_classify_error(HTTPError(503))[:2], (True, "model"))
         self.assertEqual(_classify_error(HTTPError(502, "502 Bad Gateway")), (True, "model", "server_502"))

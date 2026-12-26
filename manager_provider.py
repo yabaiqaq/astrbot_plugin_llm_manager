@@ -14,10 +14,13 @@
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import json
+import math
 import re
 import sys
 from collections.abc import AsyncGenerator
+from datetime import datetime, timezone
 from typing import Any
 
 from astrbot.api import logger
@@ -32,7 +35,10 @@ _PLUGIN_NAME = "astrbot_plugin_llm_manager"
 
 #: Provider 实现版本标记。AstrBot 只会重建插件模块、不会重建已缓存的
 #: Provider 实例；插件加载时对比该标记即可识别“还在跑旧代码”的实例。
-PROVIDER_IMPL_VERSION = 5
+PROVIDER_IMPL_VERSION = 6
+
+#: sticky 降级冷却到期后，后台探活主模型的单次超时（秒）
+RECOVERY_PROBE_TIMEOUT_SECONDS = 15.0
 
 #: 模块级 Store 单例，由插件 Star 初始化时注入
 _store: Store | None = None
@@ -240,6 +246,20 @@ def _extract_usage(response: Any) -> dict[str, int] | None:
 # ---------- 故障转移：错误分类 ----------
 
 _STATUS_IN_MESSAGE = re.compile(r"(?<![\d.])([45]\d{2})(?![\d.])")
+_UNBLOCK_ISO_RE = re.compile(
+    r"(?:earliest\s+unblock\s+at|unblock\s+at|retry\s+after|reset\s+at|"
+    r"available\s+at|恢复时间[：:]?)\s*"
+    r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+    re.IGNORECASE,
+)
+_RETRY_AFTER_DURATION_RE = re.compile(
+    r"(?:retry|try\s+again|wait|unblock)\s+(?:after|in)\s+"
+    r"(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b",
+    re.IGNORECASE,
+)
+_ZH_UNBLOCK_DURATION_RE = re.compile(
+    r"(?:(\d+)\s*小时)?\s*(?:(\d+)\s*分(?:钟)?)?\s*(?:(\d+)\s*秒)?\s*后(?:解封|恢复|重试)"
+)
 
 _CONTEXT_PATTERNS = (
     "context length", "context window", "maximum context", "too many tokens",
@@ -404,6 +424,99 @@ def _classify_error(exc: BaseException) -> tuple[bool, str, str]:
     return False, "", "unknown"
 
 
+def _extract_retry_after_seconds(
+    exc: BaseException,
+    now: datetime | None = None,
+) -> int | None:
+    """尝试从异常的响应头或报错正文中解析上游明确给出的解封/重试等待秒数。
+
+    支持：
+      - HTTP Retry-After 响应头（数字秒数或 HTTP 日期）
+      - 报错中的 ISO-8601 解封时间（如 `earliest unblock at 2026-12-25T16:28:06+08:00`）
+      - 报错中的相对时长（如 `retry after 45s`、`try again in 5 minutes`、`1小时44分后解封`）
+    """
+    current = now if now is not None else datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+
+    # 1. HTTP Retry-After 头
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers is None and isinstance(resp, dict):
+        headers = resp.get("headers")
+    raw_header = None
+    if headers is not None:
+        if hasattr(headers, "get"):
+            raw_header = headers.get("retry-after") or headers.get("Retry-After")
+        if raw_header is None and hasattr(headers, "items"):
+            for k, v in headers.items():
+                if str(k).casefold() == "retry-after":
+                    raw_header = v
+                    break
+    if raw_header is not None:
+        header_str = str(raw_header).strip()
+        if header_str:
+            try:
+                secs = math.ceil(float(header_str))
+                if secs > 0:
+                    return secs
+            except ValueError:
+                try:
+                    dt = email.utils.parsedate_to_datetime(header_str)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    delta = math.ceil((dt - current).total_seconds())
+                    if delta > 0:
+                        return delta
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+    text = str(exc or "")
+    if not text:
+        return None
+
+    # 2. ISO-8601 解封时间
+    match = _UNBLOCK_ISO_RE.search(text)
+    if match:
+        iso_str = match.group(1).strip()
+        if iso_str.endswith(("Z", "z")):
+            iso_str = iso_str[:-1] + "+00:00"
+        elif re.search(r"[+-]\d{4}$", iso_str):
+            iso_str = iso_str[:-2] + ":" + iso_str[-2:]
+        try:
+            dt = datetime.fromisoformat(iso_str)
+            if dt.tzinfo is None:
+                local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+                dt = dt.replace(tzinfo=local_tz)
+            delta = math.ceil((dt.astimezone(timezone.utc) - current.astimezone(timezone.utc)).total_seconds())
+            if delta > 0:
+                return delta
+        except ValueError:
+            pass
+
+    # 3. 英文相对等待时长
+    match = _RETRY_AFTER_DURATION_RE.search(text)
+    if match:
+        amount = float(match.group(1))
+        unit = match.group(2).casefold()
+        mult = 3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1
+        secs = math.ceil(amount * mult)
+        if secs > 0:
+            return secs
+
+    # 4. 中文相对时长（如“1小时44分后解封”）
+    match = _ZH_UNBLOCK_DURATION_RE.search(text)
+    if match and any(match.groups()):
+        hours = int(match.group(1) or 0)
+        minutes = int(match.group(2) or 0)
+        seconds = int(match.group(3) or 0)
+        total = hours * 3600 + minutes * 60 + seconds
+        if total > 0:
+            return total
+
+    return None
+
+
 def _error_label(exc: BaseException) -> str:
     """日志用的错误标签，只包含异常类型和状态码，不泄露密钥。"""
     status = _exception_status(exc)
@@ -496,6 +609,7 @@ class LLMManagerProvider(Provider):
     def __init__(self, provider_config: dict[str, Any], provider_settings: Any) -> None:
         Provider.__init__(self, provider_config, provider_settings)
         self._backend_cache: dict[tuple[str, str], Any] = {}
+        self._probe_tasks: set[asyncio.Task[Any]] = set()
         # 记录创建时的实现版本与模块对象：插件热重载后，这两者都会与
         # 当前模块不一致，插件据此主动重建 Provider，免去完整重启。
         self._impl_version = PROVIDER_IMPL_VERSION
@@ -693,12 +807,6 @@ class LLMManagerProvider(Provider):
             return routed
 
         source_id = (default.get("source") or {}).get("id", "")
-        if not store.is_cooling(
-            default["instance"]["id"], default["model_name"], source_id
-        ):
-            store.clear_degraded()
-            return routed
-
         target = store.route_entry(degraded["instance_id"], degraded["model"])
         if target is None:
             store.clear_degraded()
@@ -725,8 +833,137 @@ class LLMManagerProvider(Provider):
                 store.set_degraded(
                     replacement["instance"]["id"], replacement["model_name"]
                 )
-                return replacement
+                target = replacement
+
+        if not store.is_cooling(
+            default["instance"]["id"], default["model_name"], source_id
+        ):
+            base_cooldown = int(fb.get("cooldown_seconds") or 0)
+            # 冷却开启且存在健康备选时：后台静默探活主模型，本条聊天继续走备选，
+            # 避免主模型尚未恢复时让真实聊天请求干等超时或引发并发惊群。
+            if (
+                base_cooldown > 0
+                and not _is_route_cooling(store, target)
+                and self._schedule_primary_probe(store, default, base_cooldown)
+            ):
+                return target
+            store.clear_degraded()
+            return routed
+
         return target
+
+    def _schedule_primary_probe(
+        self,
+        store: Any,
+        default: dict[str, Any],
+        base_cooldown: int,
+    ) -> bool:
+        """单并发调度主模型后台探活；无可用事件循环时返回 False 回退直探。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        inst_id = default["instance"]["id"]
+        model_name = default["model_name"]
+        try_begin = getattr(store, "try_begin_probe", None)
+        if callable(try_begin) and not try_begin(inst_id, model_name):
+            # 已有后台探活在途：本条请求直接继续走备用，不重复发起探活
+            return True
+        try:
+            task = loop.create_task(
+                self._probe_primary(store, default, base_cooldown)
+            )
+        except Exception:  # noqa: BLE001
+            end_probe = getattr(store, "end_probe", None)
+            if callable(end_probe):
+                end_probe(inst_id, model_name)
+            return False
+        self._probe_tasks.add(task)
+        task.add_done_callback(self._probe_tasks.discard)
+        return True
+
+    async def _probe_primary(
+        self,
+        store: Any,
+        default: dict[str, Any],
+        base_cooldown: int,
+    ) -> None:
+        """后台轻量探测主模型是否已恢复，成功才解除全局降级，失败则指数退避。"""
+        inst_id = default["instance"]["id"]
+        model_name = default["model_name"]
+        source_id = (default.get("source") or {}).get("id", "")
+        default_key = _route_key(default)
+        try:
+            current_default = store.resolve(umo=None)
+            if (
+                current_default is None
+                or _route_key(current_default) != default_key
+                or store.degraded_model() is None
+            ):
+                return
+
+            backend = self._backend_for(
+                default["source"], _fallback_timeout, model_name
+            )
+            self._apply_model_to_backend(backend, model_name)
+            test_fn = getattr(backend, "test", None)
+            if not callable(test_fn):
+                store.clear_degraded()
+                return
+
+            try:
+                await asyncio.wait_for(
+                    test_fn(), timeout=RECOVERY_PROBE_TIMEOUT_SECONDS
+                )
+            except asyncio.CancelledError:
+                raise
+            except NotImplementedError:
+                store.clear_degraded()
+                return
+            except Exception as exc:  # noqa: BLE001
+                latest_default = store.resolve(umo=None)
+                if latest_default is None or _route_key(latest_default) != default_key:
+                    return
+                _, scope, reason = _classify_error(exc)
+                hint = _extract_retry_after_seconds(exc)
+                mark_fn = getattr(store, "mark_failure_cooldown", None)
+                if callable(mark_fn):
+                    effective_cd, streak = mark_fn(
+                        inst_id,
+                        model_name,
+                        source_id,
+                        base_cooldown,
+                        scope or "model",
+                        hint_seconds=hint,
+                    )
+                else:
+                    store.mark_cooldown(
+                        inst_id, model_name, source_id, base_cooldown, scope or "model"
+                    )
+                    effective_cd, streak = base_cooldown, 1
+                logger.info(
+                    "[LLM Manager] 主模型后台探活仍失败，继续保持降级 | %s | %s | 原因=%s | 下次探活=%ss(第%s次)",
+                    _describe_route(default),
+                    _error_label(exc),
+                    reason,
+                    effective_cd,
+                    streak,
+                )
+                return
+
+            latest_default = store.resolve(umo=None)
+            if latest_default is None or _route_key(latest_default) != default_key:
+                return
+            store.clear_cooldown(inst_id, model_name, source_id)
+            store.clear_degraded()
+            logger.info(
+                "[LLM Manager] 主模型后台探活成功，已恢复主模型 | %s",
+                _describe_route(default),
+            )
+        finally:
+            end_probe = getattr(store, "end_probe", None)
+            if callable(end_probe):
+                end_probe(inst_id, model_name)
 
     def _update_global_degrade(
         self,
@@ -914,22 +1151,45 @@ class LLMManagerProvider(Provider):
         cooldown_seconds: int,
         enabled: bool,
     ) -> bool:
-        """记录失败并按需标记冷却，返回是否值得尝试下一个候选。"""
+        """记录失败并按需标记指数退避冷却（遵循上游解封时间），返回是否可重试。"""
         retryable, scope, reason = _classify_error(exc)
+        applied_cd = 0
+        streak = 0
         if enabled and retryable and cooldown_seconds > 0:
             source_id = (routed.get("source") or {}).get("id", "")
-            get_store().mark_cooldown(
-                routed["instance"]["id"],
-                routed["model_name"],
-                source_id,
-                cooldown_seconds,
-                scope,
-            )
+            hint = _extract_retry_after_seconds(exc)
+            store = get_store()
+            mark_fn = getattr(store, "mark_failure_cooldown", None)
+            if callable(mark_fn):
+                applied_cd, streak = mark_fn(
+                    routed["instance"]["id"],
+                    routed["model_name"],
+                    source_id,
+                    cooldown_seconds,
+                    scope,
+                    hint_seconds=hint,
+                )
+            else:
+                store.mark_cooldown(
+                    routed["instance"]["id"],
+                    routed["model_name"],
+                    source_id,
+                    cooldown_seconds,
+                    scope,
+                )
+                applied_cd, streak = cooldown_seconds, 1
         log = logger.info if enabled else logger.debug
-        log(
-            "[LLM Manager] 模型调用失败 | %s | %s | 原因=%s | 可重试=%s",
-            _describe_route(routed), _error_label(exc), reason, retryable,
-        )
+        if applied_cd > 0:
+            log(
+                "[LLM Manager] 模型调用失败 | %s | %s | 原因=%s | 可重试=%s | 冷却=%ss(第%s次)",
+                _describe_route(routed), _error_label(exc), reason, retryable,
+                applied_cd, streak,
+            )
+        else:
+            log(
+                "[LLM Manager] 模型调用失败 | %s | %s | 原因=%s | 可重试=%s",
+                _describe_route(routed), _error_label(exc), reason, retryable,
+            )
         return retryable
 
     def _on_success(

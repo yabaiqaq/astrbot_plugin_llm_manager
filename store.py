@@ -47,6 +47,10 @@ FALLBACK_MODES = ("transient", "sticky")
 MIN_FALLBACK_ATTEMPTS = 2
 MAX_FALLBACK_ATTEMPTS = 5
 MAX_FALLBACK_POOL = 20
+#: 连续失败指数退避的冷却上限（秒，30 分钟）
+MAX_BACKOFF_COOLDOWN_SECONDS = 1800
+#: 遵循上游明确解封时间 / Retry-After 的冷却上限（秒，2 小时）
+MAX_UPSTREAM_COOLDOWN_SECONDS = 7200
 DEFAULT_FALLBACK_MAX_ATTEMPTS = 3
 DEFAULT_FALLBACK_COOLDOWN = 120
 MAX_FALLBACK_COOLDOWN = 3600
@@ -152,10 +156,13 @@ class Store:
         self._file_state: tuple[int, int] | None = self._stat_state()
         # Token 消耗统计（与 backends.json 同目录的 stats.jsonl）
         self.stats = Stats(self.path.parent / "stats.json")
-        # 运行时健康状态（进程内，不写盘）：故障转移冷却
+        # 运行时健康状态（进程内，不写盘）：故障转移冷却、退避计数与后台探活锁
         self._cooldown_lock = threading.Lock()
         self._model_cooldowns: dict[tuple[str, str], float] = {}
         self._source_cooldowns: dict[str, float] = {}
+        self._model_fail_streaks: dict[tuple[str, str], int] = {}
+        self._source_fail_streaks: dict[str, int] = {}
+        self._probing_keys: set[tuple[str, str]] = set()
 
     # ---------- 基础 ----------
 
@@ -1122,8 +1129,11 @@ class Store:
                 item = catalog.get(key)
                 source_id = item["source_id"] if item else ""
                 removed = self._model_cooldowns.pop(key, None) is not None
+                self._model_fail_streaks.pop(key, None)
                 if source_id and self._source_cooldowns.pop(source_id, None) is not None:
                     removed = True
+                if source_id:
+                    self._source_fail_streaks.pop(source_id, None)
                 if removed:
                     cleared += 1
         return cleared
@@ -1214,12 +1224,76 @@ class Store:
             else:
                 self._model_cooldowns[(instance_id, model)] = until
 
+    def mark_failure_cooldown(
+        self,
+        instance_id: str,
+        model: str,
+        source_id: str,
+        base_seconds: int,
+        scope: str = "model",
+        hint_seconds: int | None = None,
+    ) -> tuple[int, int]:
+        """按连续失败次数做指数退避冷却，并尊重上游明确给出的解封时间。
+
+        base_seconds <= 0 表示关闭冷却，直接返回 (0, 0)。
+        返回 (实际冷却秒数, 当前连续失败次数)。
+        """
+        base = int(base_seconds or 0)
+        if base <= 0:
+            return 0, 0
+        with self._cooldown_lock:
+            now = time.monotonic()
+            self._model_cooldowns = {
+                key: value for key, value in self._model_cooldowns.items()
+                if value > now
+            }
+            self._source_cooldowns = {
+                key: value for key, value in self._source_cooldowns.items()
+                if value > now
+            }
+            use_source = scope == "source" and bool(source_id)
+            if use_source:
+                streak = self._source_fail_streaks.get(source_id, 0) + 1
+                self._source_fail_streaks[source_id] = streak
+            else:
+                key = (instance_id, model)
+                streak = self._model_fail_streaks.get(key, 0) + 1
+                self._model_fail_streaks[key] = streak
+
+            backoff_cap = max(base, MAX_BACKOFF_COOLDOWN_SECONDS)
+            effective = min(base * (2 ** min(streak - 1, 6)), backoff_cap)
+            if hint_seconds is not None and int(hint_seconds) > 0:
+                hint_capped = min(int(hint_seconds), MAX_UPSTREAM_COOLDOWN_SECONDS)
+                effective = max(effective, hint_capped)
+
+            until = now + effective
+            if use_source:
+                self._source_cooldowns[source_id] = until
+            else:
+                self._model_cooldowns[(instance_id, model)] = until
+            return int(effective), streak
+
+    def fail_streak(
+        self,
+        instance_id: str,
+        model: str,
+        source_id: str = "",
+    ) -> int:
+        """返回该模型/源当前的连续失败次数（0 表示健康或已重置）。"""
+        with self._cooldown_lock:
+            streak = self._model_fail_streaks.get((instance_id, model), 0)
+            if source_id:
+                streak = max(streak, self._source_fail_streaks.get(source_id, 0))
+            return streak
+
     def clear_cooldown(self, instance_id: str, model: str, source_id: str) -> None:
-        """调用成功后清除该模型与 source 的冷却。"""
+        """调用成功后清除该模型与 source 的冷却及退避计数。"""
         with self._cooldown_lock:
             self._model_cooldowns.pop((instance_id, model), None)
+            self._model_fail_streaks.pop((instance_id, model), None)
             if source_id:
                 self._source_cooldowns.pop(source_id, None)
+                self._source_fail_streaks.pop(source_id, None)
 
     def cooldown_remaining(
         self,
@@ -1241,11 +1315,31 @@ class Store:
     def is_cooling(self, instance_id: str, model: str, source_id: str = "") -> bool:
         return self.cooldown_remaining(instance_id, model, source_id) > 0
 
+    def try_begin_probe(self, instance_id: str, model: str) -> bool:
+        """单并发探活锁：成功占位返回 True，已在探活中返回 False。"""
+        key = (instance_id, model)
+        with self._cooldown_lock:
+            if key in self._probing_keys:
+                return False
+            self._probing_keys.add(key)
+            return True
+
+    def end_probe(self, instance_id: str, model: str) -> None:
+        with self._cooldown_lock:
+            self._probing_keys.discard((instance_id, model))
+
+    def is_probing(self, instance_id: str, model: str) -> bool:
+        with self._cooldown_lock:
+            return (instance_id, model) in self._probing_keys
+
     def reset_cooldowns(self) -> None:
-        """清空全部运行时冷却（测试与手动恢复用）。"""
+        """清空全部运行时冷却、退避计数与探活状态（测试与手动恢复用）。"""
         with self._cooldown_lock:
             self._model_cooldowns.clear()
             self._source_cooldowns.clear()
+            self._model_fail_streaks.clear()
+            self._source_fail_streaks.clear()
+            self._probing_keys.clear()
 
     # ---------- 从 AstrBot 系统配置导入 ----------
 

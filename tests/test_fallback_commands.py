@@ -248,6 +248,34 @@ class FallbackCommandTest(unittest.TestCase):
         self.assertIn("用法：", output)
         self.assertIn("/llmm fallback add", output)
 
+    def test_recover_command_probes_primary_and_clears_degrade(self):
+        self.store.set_degraded("A_通用", "m2")
+        self.store.mark_failure_cooldown("A_通用", "m1", "A", 120, "model")
+        self.store.mark_failure_cooldown("A_通用", "m1", "A", 120, "model")
+
+        status_out, = self.run_command("/llmm fallback")
+        self.assertIn("连续失败 2 次，退避中", status_out)
+        self.assertIn("/llmm f recover", status_out)
+
+        async def fail_probe(store, item):
+            return (item, False, 0.0, "HTTP 503")
+
+        self.plugin._test_one_model = fail_probe
+        out_fail, = self.run_command("/llmm fallback recover")
+        self.assertIn("仍不可用", out_fail)
+        self.assertIsNotNone(self.store.degraded_model())
+
+        async def ok_probe(store, item):
+            return (item, True, 88.0, None)
+
+        self.plugin._test_one_model = ok_probe
+        out_ok, = self.run_command("/llmm fallback probe")
+        self.assertIn("探活正常", out_ok)
+        self.assertIn("已解除全局降级", out_ok)
+        self.assertIsNone(self.store.degraded_model())
+        self.assertEqual(self.store.cooldown_remaining("A_通用", "m1", "A"), 0)
+        self.assertEqual(self.store.fail_streak("A_通用", "m1", "A"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

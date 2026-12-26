@@ -297,6 +297,7 @@ def _fallback_usage() -> str:
         "  /llmm f cd 0-3600             冷却秒数，0 关闭\n"
         "  /llmm fc | /llmm f c          静态校验，不调用模型\n"
         "  /llmm ft | /llmm f t          主模型 + 备选并行测速（会真实调用）\n"
+        "  /llmm f recover               立即探测主模型，正常则解除降级\n"
         "旧写法示例：/llmm fallback add 2 与 /llmm f add 2 等价。"
     )
 
@@ -465,12 +466,22 @@ def _render_fallback(store: Store, umo: str | None = None) -> str:
         primary_text = f"{default['instance']['id']}/{default['model_name']}"
         if primary_num is not None:
             primary_text = f"[{primary_num}] {primary_text}"
+    def _fmt_dur(sec: int) -> str:
+        if sec < 120:
+            return f"{sec} 秒"
+        if sec < 3600:
+            m, s = divmod(sec, 60)
+            return f"{m} 分 {s} 秒" if s else f"{m} 分"
+        h, rem = divmod(sec, 3600)
+        m = rem // 60
+        return f"{h} 小时 {m} 分" if m else f"{h} 小时"
+
     mode_text = (
-        "主模型失败时全局降级到备选池首个可用模型，主模型冷却结束后自动回到主模型"
+        "主模型失败时全局降级到备选池首个可用模型，冷却到期后后台静默探活恢复"
         if mode == "sticky"
         else "每轮先试主模型，失败才临时降级"
     )
-    cooldown_text = f"{cooldown} 秒" + ("（已关闭）" if cooldown == 0 else "")
+    cooldown_text = f"{cooldown} 秒" + ("（已关闭）" if cooldown == 0 else "（连续失败指数退避）")
     if cooldown == 0 and mode == "sticky":
         cooldown_text += "（sticky 下每轮都会先探测主模型）"
 
@@ -483,19 +494,24 @@ def _render_fallback(store: Store, umo: str | None = None) -> str:
     ]
 
     if default:
-        remaining = store.cooldown_remaining(
-            default["instance"]["id"],
-            default["model_name"],
-            (default.get("source") or {}).get("id", ""),
-        )
+        def_inst = default["instance"]["id"]
+        def_model = default["model_name"]
+        def_src = (default.get("source") or {}).get("id", "")
+        is_probing_fn = getattr(store, "is_probing", None)
+        if callable(is_probing_fn) and is_probing_fn(def_inst, def_model):
+            lines.append("主模型状态：后台静默探活中...")
+        remaining = store.cooldown_remaining(def_inst, def_model, def_src)
         if remaining > 0:
-            lines.append(f"主模型冷却：剩余 {remaining} 秒")
+            streak_fn = getattr(store, "fail_streak", None)
+            streak = streak_fn(def_inst, def_model, def_src) if callable(streak_fn) else 0
+            extra = f"（连续失败 {streak} 次，退避中）" if streak > 1 else ""
+            lines.append(f"主模型冷却：剩余 {_fmt_dur(remaining)}{extra}")
 
     degraded = store.degraded_model()
     if degraded:
         lines.append(
             f"全局降级：{degraded['instance_id']}/{degraded['model']}"
-            "（所有会话共用，主模型冷却结束后恢复）"
+            "（所有会话共用，冷却到期后台探活恢复；/llmm f recover 可立即探测）"
         )
 
     override = store.get_conversation_override(umo) if umo else None
@@ -547,6 +563,13 @@ def _resolve_and_apply(
         umo = event.unified_msg_origin
         cleared = store.clear_conversation_override(umo)
         had_degraded = store.clear_degraded()
+        default = store.resolve(umo=None)
+        if default is not None:
+            store.clear_cooldown(
+                default["instance"]["id"],
+                default["model_name"],
+                (default.get("source") or {}).get("id", ""),
+            )
         cur = store.data.get("default_instance", "")
         if cleared or had_degraded:
             return f"已恢复到全局默认：{cur or '（未设置）'}"
@@ -772,7 +795,7 @@ class _ToolEventProxy:
         return str(text)
 
 
-@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.4")
+@register(PLUGIN_NAME, "yabaiqaq", "LLM 供应商三级管理插件：统一后端、分组与模型切换", "3.2.5")
 class LLMManagerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -1246,11 +1269,12 @@ class LLMManagerPlugin(Star):
             "c": "check",
             "cd": "cooldown",
             "mv": "move",
+            "probe": "recover", "恢复": "recover", "探活": "recover",
         }
         action = aliases.get(raw_action, raw_action) or "list"
 
         write_actions = {
-            "add", "rm", "move", "clear", "on", "off", "mode", "max", "cooldown",
+            "add", "rm", "move", "clear", "on", "off", "mode", "max", "cooldown", "recover",
         }
         if action in write_actions and not self._is_bot_admin(event):
             yield event.plain_result(
@@ -1600,6 +1624,44 @@ class LLMManagerPlugin(Star):
                     f"已跳过 {skipped} 条失效/停用备选（/llmm fc 查看）"
                 )
             yield event.plain_result("\n".join(lines))
+            return
+
+        if action == "recover":
+            default = store.resolve(umo=None)
+            if default is None:
+                yield event.plain_result("尚未配置任何可用模型。")
+                return
+            main_num = None
+            for catalog_item in store.build_catalog():
+                if (
+                    catalog_item["instance_id"] == default["instance"]["id"]
+                    and catalog_item["model"] == default["model_name"]
+                ):
+                    main_num = catalog_item["num"]
+                    break
+            item = {
+                "num": main_num,
+                "instance_id": default["instance"]["id"],
+                "model": default["model_name"],
+                "source_id": (default.get("source") or {}).get("id", ""),
+                "disabled": False,
+            }
+            _, success, latency, error = await self._test_one_model(store, item)
+            num_badge = f"[{main_num}] " if main_num is not None else ""
+            label = f"{num_badge}{item['instance_id']}/{item['model']}"
+            if success:
+                store.clear_cooldown(
+                    item["instance_id"], item["model"], item["source_id"]
+                )
+                had_degraded = store.clear_degraded()
+                suffix = "已解除全局降级，恢复为主模型。" if had_degraded else "已清除冷却，当前正常使用主模型。"
+                yield event.plain_result(
+                    f"✅ 主模型 {label} 探活正常（{latency:.0f} ms），{suffix}"
+                )
+            else:
+                yield event.plain_result(
+                    f"❌ 主模型 {label} 仍不可用（{error}），保持当前状态不变。"
+                )
             return
 
         yield event.plain_result(_fallback_usage())
@@ -2557,7 +2619,7 @@ class LLMManagerPlugin(Star):
         """执行 LLM 供应商管理插件（/llmm）的日常管理指令。权限规则：查询当前模型（无参数的 use）与测速当前模型（无参数的 test）所有用户均可调用；其余全部指令（查看列表、搜索模型/源、切换模型、设置默认、指定模型测速、Token 统计、故障转移查看与调整等）仅机器人管理员可用。
 
         Args:
-            command(string): 要执行的 /llmm 子命令及参数（可省去 /llmm 前缀）。所有人可用：use（无参数，查当前模型）、test（无参数，测速当前模型）。仅机器人管理员可用：list 或 ls [-t]（查看全部模型）；search 或 s <关键词...>（按模型名/提供商源ID/站名/接口地址模糊搜索并获取序号，自动忽略连字符与下划线）；use 或 u <序号|模型ID|实例ID|global> [-c]（切换模型或恢复默认）；default 或 d [目标]（查看或设置全局默认）；test 或 t <目标...>（测速指定模型，单次最多 10 个）；stats 或 st [1d|7d|30d|all]（Token 消耗排行）；fallback 或 f [on|off|add <目标...>|rm <池序号...>|mv <序号> <新位置>|mode transient|sticky|max 2-5|cd 0-3600|check|test]（故障转移日常管理，禁止 clear）；fc；ft；help。禁止执行 add/rm/import/resync/group/model/enable/disable/fallback clear。
+            command(string): 要执行的 /llmm 子命令及参数（可省去 /llmm 前缀）。所有人可用：use（无参数，查当前模型）、test（无参数，测速当前模型）。仅机器人管理员可用：list 或 ls [-t]（查看全部模型）；search 或 s <关键词...>（按模型名/提供商源ID/站名/接口地址模糊搜索并获取序号，自动忽略连字符与下划线）；use 或 u <序号|模型ID|实例ID|global> [-c]（切换模型或恢复默认）；default 或 d [目标]（查看或设置全局默认）；test 或 t <目标...>（测速指定模型，单次最多 10 个）；stats 或 st [1d|7d|30d|all]（Token 消耗排行）；fallback 或 f [on|off|add <目标...>|rm <池序号...>|mv <序号> <新位置>|mode transient|sticky|max 2-5|cd 0-3600|check|test|recover]（故障转移日常管理，禁止 clear）；fc；ft；help。禁止执行 add/rm/import/resync/group/model/enable/disable/fallback clear。
             send_image(boolean): 是否向聊天发送列表/搜索卡片图片。仅当用户明确要求查看或展示模型列表、搜索结果时传 true；若只是为了后续切换、测速或调整故障转移而内部查询序号，必须传 false（静默查文本，不向聊天发图刷屏）。非 list/search 指令忽略此参数。
         """
         if not self.config.get("enable_llm_tool", True):

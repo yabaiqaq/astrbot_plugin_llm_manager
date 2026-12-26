@@ -292,6 +292,46 @@ class FallbackStoreTest(unittest.TestCase):
     def test_zero_cooldown_does_nothing(self):
         self.store.mark_cooldown("A_通用", "m1", "A", 0, "source")
         self.assertFalse(self.store.is_cooling("A_通用", "m1", "A"))
+        self.assertEqual(
+            self.store.mark_failure_cooldown("A_通用", "m1", "A", 0, "model", hint_seconds=300),
+            (0, 0),
+        )
+
+    def test_failure_cooldown_exponential_backoff_and_upstream_hint(self):
+        # 连续失败按 1x / 2x / 4x / 8x 指数退避，上限 1800s
+        cd1, s1 = self.store.mark_failure_cooldown("A_通用", "m1", "A", 120, "model")
+        cd2, s2 = self.store.mark_failure_cooldown("A_通用", "m1", "A", 120, "model")
+        cd3, s3 = self.store.mark_failure_cooldown("A_通用", "m1", "A", 120, "model")
+        cd4, s4 = self.store.mark_failure_cooldown("A_通用", "m1", "A", 120, "model")
+        cd5, s5 = self.store.mark_failure_cooldown("A_通用", "m1", "A", 120, "model")
+        self.assertEqual((cd1, s1), (120, 1))
+        self.assertEqual((cd2, s2), (240, 2))
+        self.assertEqual((cd3, s3), (480, 3))
+        self.assertEqual((cd4, s4), (960, 4))
+        self.assertEqual((cd5, s5), (1800, 5))
+        self.assertEqual(self.store.fail_streak("A_通用", "m1", "A"), 5)
+
+        # 成功后清除冷却与退避计数
+        self.store.clear_cooldown("A_通用", "m1", "A")
+        self.assertEqual(self.store.fail_streak("A_通用", "m1", "A"), 0)
+
+        # 上游解封提示大于基准冷却时优先采用，并封顶至 7200s
+        cd_hint, _ = self.store.mark_failure_cooldown(
+            "A_通用", "m1", "A", 120, "model", hint_seconds=6240
+        )
+        self.assertEqual(cd_hint, 6240)
+        cd_cap, _ = self.store.mark_failure_cooldown(
+            "A_通用", "m1", "A", 120, "model", hint_seconds=999999
+        )
+        self.assertEqual(cd_cap, 7200)
+
+    def test_probe_lock_is_single_flight(self):
+        self.assertTrue(self.store.try_begin_probe("A_通用", "m1"))
+        self.assertTrue(self.store.is_probing("A_通用", "m1"))
+        self.assertFalse(self.store.try_begin_probe("A_通用", "m1"))
+        self.store.end_probe("A_通用", "m1")
+        self.assertFalse(self.store.is_probing("A_通用", "m1"))
+        self.assertTrue(self.store.try_begin_probe("A_通用", "m1"))
 
 
 if __name__ == "__main__":
